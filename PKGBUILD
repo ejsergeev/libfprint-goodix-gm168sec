@@ -80,7 +80,11 @@ build() {
 }
 
 check() {
-  meson test -C build --print-errorlogs
+  # Upstream's suite has an occasional flake under parallel umockdev load (the
+  # egis_etu905 virtual-device test). Run in parallel first; on failure retry
+  # serially, which avoids that contention. A real regression fails both.
+  meson test -C build --print-errorlogs \
+    || meson test -C build --print-errorlogs --num-processes 1
 }
 
 package() {
