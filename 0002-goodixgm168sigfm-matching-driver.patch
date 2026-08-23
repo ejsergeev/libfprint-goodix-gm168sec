@@ -1,0 +1,3966 @@
+diff --git a/libfprint/drivers/goodixgm168sigfm/README.md b/libfprint/drivers/goodixgm168sigfm/README.md
+new file mode 100644
+index 0000000..2551237
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/README.md
+@@ -0,0 +1,120 @@
++# goodixgm168sigfm — native libfprint FpDevice driver (SIGFM matcher)
++
++A **separate** driver from `goodixgm168` (the capture-only `FpImageDevice`, which
++stays untouched and is hardwired to NBIS/Bozorth). This one subclasses **`FpDevice`**
++so it can run the open **SIGFM** SIFT matcher host-side and report verdicts via
++`fpi_device_verify/identify_report` — no libfprint core change (the OMGrant/ft9201
++model, research/06 and research/34).
++
++It implements the **per-finger best-effort** policy proven in research/34:
++quality-gated enrollment (only enrol a finger whose presses are mutually
++consistent), FAR≈0 verify with fprintd/PAM retry, host-stored `FPI_PRINT_RAW`
++templates.
++
++## Status
++
++| component | state |
++|---|---|
++| SIGFM engine (`sigfm_engine.{h,cpp}`) — quality gate, verify, serialize | **complete, compiled, validated** (research/34) |
++| route-B preprocessing (`goodix_gm168_pp.{h,c}`) | complete |
++| FpDevice class, vfuncs, `FPI_PRINT_RAW` enroll/verify/identify wiring | **complete** |
++| async USB/TLS/init/**capture**/re-arm/recover state machines | **complete** (ported from `../goodixgm168/goodix_gm168.c`) |
++| build integration (meson, auto-enabled when OpenCV 5 present) | **complete** |
++| compile + `meson test` | **131/131 green** |
++| engine path validated offline vs research/34 dataset | **passed** (`../../../../hwtest/sigfm-engine-offline`) |
++| live enroll/verify on real hardware (public libfprint API) | **passed 2026-08-22** (see below) |
++
++The capture seam is wired: two `fpi_ssm` state machines (INIT: wake → TLS-PSK →
++`set_param` → calibration → arm; PRESS: wait-touch → scan → decode →
++`gm168_pp_route_b()` → add-frame → re-arm → wait-lift) ported from the capture
++driver's init/handshake/capture/rearm/recover run-states. Initialisation runs lazily
++before the first press; all frames of one physical press go into one `SigfmPress`,
++and the lift wait keeps presses independent. See research/35 for details.
++
++Live-hardware sign-off (2026-08-22, via the public libfprint API): 14-press
++enroll with the quality gate accepting a cluster; same-finger cross-press
++verify **MATCH, score 495 vs T=60**; different finger **5/5 NO MATCH, score
++0**; cancel unwinds cleanly; the `FPI_PRINT_RAW` template survives a
++re-`deserialize` (restart) and re-verifies MATCH. Harness:
++
++```
++sudo systemctl stop fprintd
++sudo ../../../../hwtest/run-fpdevice-test.sh all          # enroll/verify/identify/cancel/persist
++sudo ../../../../hwtest/run-fpdevice-test.sh verifyother  # different finger -> NO MATCH
++```
++
++## Files
++- `goodix_gm168_sigfm.c` — the FpDevice driver (class, vfuncs, engine + FpPrint wiring).
++- `sigfm_engine.{h,cpp}` — C API over SIGFM: `gm168_sigfm_enroll` (quality gate),
++  `gm168_sigfm_gallery_load`, `gm168_sigfm_verify`. Operating point in the header
++  (`TGATE=15, MIN_ENROLL=5, TVERIFY=60, NR_ENROLL=14, MAX_RETRY=5`).
++- `goodix_gm168_pp.{h,c}` — route-B raw16+bg → 8-bit ridge image.
++- `sigfm.cpp/.hpp`, `img-info.hpp`, `binary.hpp` — vendored SIGFM (LGPL-2.1), unmodified.
++- `meson.build` — reference source list + OpenCV dep.
++
++## Integrating into the build (already applied in this tree)
++
++The driver adds an **OpenCV 5** dependency and is auto-enabled when OpenCV 5 is
++present, skipped silently otherwise (like the SPI drivers). The edits, all made
++against this tree:
++
++1. **top-level `meson.build`**, next to the `drivers = get_option(...)` line, probe
++   OpenCV once:
++   ```meson
++   opencv5_probe = dependency('opencv5', required: false)
++   ```
++2. **top-level `meson.build`**, in `drivers_info`:
++   ```meson
++   'goodixgm168sigfm': { 'helper': ['openssl', 'opencv'], 'optional': not opencv5_probe.found() },
++   ```
++3. **top-level `meson.build`**, in the helper-resolution `foreach`, next to the
++   `openssl` branch — add only the four modules SIGFM needs (the full `opencv5.pc`
++   link line pulls viz/hdf/etc., which fail to link and break `g-ir-scanner`):
++   ```meson
++   elif i == 'opencv'
++       opencv_libs = []
++       foreach opencv_module : ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann']
++           opencv_libs += cpp.find_library(opencv_module)
++       endforeach
++       optional_deps += declare_dependency(
++           compile_args: '-I' + opencv5_probe.get_variable(pkgconfig: 'includedir'),
++           dependencies: opencv_libs,
++       )
++   ```
++4. **`libfprint/meson.build`**, in the `drivers` dict (shared sources are de-duped
++   by meson when both drivers build):
++   ```meson
++   'goodixgm168sigfm' : files(
++       'drivers/goodixgm168sigfm/goodix_gm168_sigfm.c',
++       'drivers/goodixgm168sigfm/goodix_gm168_pp.c',
++       'drivers/goodixgm168sigfm/sigfm_engine.cpp',
++       'drivers/goodixgm168sigfm/sigfm.cpp',
++       'drivers/goodixgm168/goodix_gm168_proto.c',
++       'drivers/goodixgm168/goodix_gm168_tls.c',
++   ),
++   ```
++5. **`libfprint/meson.build`**, add an empty key to `helper_sources` so the
++   `opencv` helper name resolves:
++   ```meson
++   'opencv': files(),
++   ```
++
++Then: `meson setup build -Ddrivers=all && meson compile -C build && meson test -C build`.
++`sigfm.cpp/.hpp`, `img-info.hpp`, `binary.hpp` are vendored SIGFM (LGPL-2.1),
++unmodified.
++
++## Testing through fprintd
++```
++sudo systemctl stop fprintd
++# with the driver built and installed, or via a libfprint test harness:
++fprintd-enroll         # ~14 touches; refuses a finger that isn't self-consistent
++fprintd-verify         # FAR≈0 at Tverify=60, fprintd retries give the K-press behaviour
++```
++Before trusting it, re-confirm the ground-truth from research/34 (a good finger
++enrolls and verifies; a different finger is rejected) and set the threshold from a
++multi-subject ROC (research/33) — a biometric matcher fails open.
++
++## Provenance / licensing
++`sigfm.*` are LGPL-2.1 from `github.com/goodix-fp-linux-dev/sigfm`, vendored
++unmodified. The OpenCV dependency is why upstream MR !418 is unmerged; this driver
++is intended for a local/AUR build, not a mainline-libfprint submission.
+diff --git a/libfprint/drivers/goodixgm168sigfm/binary.hpp b/libfprint/drivers/goodixgm168sigfm/binary.hpp
+new file mode 100644
+index 0000000..da9c740
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/binary.hpp
+@@ -0,0 +1,215 @@
++
++#pragma once
++
++#include "opencv2/core/mat.hpp"
++#include <array>
++#include <cstring>
++#include <stdexcept>
++#include <type_traits>
++#include <vector>
++
++namespace bin {
++using byte = unsigned char;
++
++class stream;
++
++template<typename T>
++struct serializer : public std::false_type {
++    void serialize(const T& m, stream& out);
++};
++
++template<typename T>
++struct deserializer : public std::false_type {
++    T deserialize(stream& in);
++};
++class stream {
++public:
++    stream() = default;
++
++    template<
++        typename Iter,
++        std::enable_if_t<std::is_same_v<typename std::iterator_traits<
++                                            std::decay_t<Iter>>::value_type,
++                                        byte>,
++                         bool> = true>
++    stream(Iter begin, Iter end) : store_{begin, end}
++    {
++    }
++
++    template<typename T, std::enable_if_t<serializer<T>::value, bool> = true>
++    constexpr stream& operator<<(T v)
++    {
++        serializer<T>::serialize(v, *this);
++        return *this;
++    }
++
++    template<typename T, std::enable_if_t<deserializer<T>::value, bool> = true>
++    constexpr stream& operator>>(T& v)
++    {
++        v = deserializer<T>::deserialize(*this);
++        return *this;
++    }
++    template<typename T, std::enable_if_t<std::is_trivial_v<T>, bool> = true>
++    constexpr stream& operator<<(T v)
++    {
++        using seg_store = std::array<byte, sizeof(T)>;
++        alignas(T) seg_store s = {};
++        std::memcpy(s.data(), &v, sizeof(T));
++        stream::write(s.begin(), s.end());
++        return *this;
++    }
++
++    template<typename T, std::enable_if_t<std::is_trivial_v<T>, bool> = true>
++    constexpr stream& operator>>(T& v)
++    {
++        using seg_store = std::array<byte, sizeof(T)>;
++        alignas(T) seg_store s = {};
++        if (store_.size() < s.size()) {
++            throw std::runtime_error{"tried to extract from too small stream"};
++        }
++        stream::read(s.begin(), s.end());
++        memcpy(&v, s.data(), sizeof(T));
++        return *this;
++    }
++    template<
++        typename Iter,
++        std::enable_if_t<std::is_same_v<typename std::iterator_traits<
++                                            std::decay_t<Iter>>::value_type,
++                                        byte>,
++                         bool> = true>
++    constexpr stream& write(Iter&& begin, Iter&& end)
++    {
++        std::copy(std::forward<Iter>(begin), std::forward<Iter>(end),
++                  std::back_inserter(store_));
++        return *this;
++    }
++
++    template<typename T, std::enable_if_t<serializer<T>::value, bool> = true>
++    stream& serialize(const T& m, stream& out)
++    {
++        serializer<T>::serialize(m, out);
++        return out;
++    }
++
++    template<
++        typename Iter,
++        std::enable_if_t<std::is_same_v<typename std::iterator_traits<
++                                            std::decay_t<Iter>>::value_type,
++                                        byte>,
++                         bool> = true>
++    constexpr stream& read(Iter&& begin, Iter&& end)
++    {
++        const auto dist = std::distance(begin, end);
++        return stream::read(begin, dist);
++    }
++
++    template<
++        typename Iter,
++        std::enable_if_t<std::is_same_v<typename std::iterator_traits<
++                                            std::decay_t<Iter>>::value_type,
++                                        byte>,
++                         bool> = true>
++    constexpr stream& read(Iter&& begin, std::size_t dist)
++    {
++        std::copy(store_.begin(), store_.begin() + dist, begin);
++        store_.erase(store_.begin(), store_.begin() + dist);
++        return *this;
++    }
++    byte* copy_buffer() const
++    {
++        byte* raw = static_cast<byte*>(malloc(store_.size()));
++        std::copy(store_.begin(), store_.end(), raw);
++        return raw;
++    }
++    std::size_t size() const { return store_.size(); }
++
++private:
++    std::vector<byte> store_;
++};
++
++template<>
++struct serializer<cv::Mat> : public std::true_type {
++    static void serialize(const cv::Mat& m, stream& out)
++    {
++        out << m.type() << m.rows << m.cols;
++        out.write(m.datastart, m.dataend);
++    }
++};
++
++template<>
++struct deserializer<cv::Mat> : public std::true_type {
++    static cv::Mat deserialize(stream& in)
++    {
++        int rows, cols, type;
++        in >> type >> rows >> cols;
++        cv::Mat m;
++        m.create(rows, cols, type);
++        in.read(m.data, std::distance(m.datastart, m.dataend));
++        return m;
++    }
++};
++
++template<typename T>
++struct deserializer<cv::Point_<T>> : public std::true_type {
++    static cv::Point2f deserialize(stream& in)
++    {
++        cv::Point_<T> p;
++        in >> p.x >> p.y;
++        return p;
++    }
++};
++template<typename T>
++struct serializer<cv::Point_<T>> : public std::true_type {
++    static void serialize(const cv::Point_<T>& pt, stream& out)
++    {
++        out << pt.x << pt.y;
++    }
++};
++
++template<>
++struct serializer<cv::KeyPoint> : public std::true_type {
++    static void serialize(const cv::KeyPoint& pt, stream& out)
++    {
++        out << pt.class_id << pt.angle << pt.octave << pt.response << pt.size
++            << pt.pt;
++    }
++};
++
++template<>
++struct deserializer<cv::KeyPoint> : public std::true_type {
++    static cv::KeyPoint deserialize(stream& in)
++    {
++        cv::KeyPoint pt;
++        in >> pt.class_id >> pt.angle >> pt.octave >> pt.response >> pt.size >>
++            pt.pt;
++        return pt;
++    }
++};
++
++template<typename T>
++struct serializer<std::vector<T>> : public std::true_type {
++    static void serialize(const std::vector<T>& vs, stream& out)
++    {
++        out << static_cast<std::size_t>(vs.size());
++        std::for_each(vs.begin(), vs.end(),
++                      [&out](const auto& el) { out << el; });
++    }
++};
++
++template<typename T>
++struct deserializer<std::vector<T>> : public std::true_type {
++    static std::vector<T> deserialize(stream& in)
++    {
++        std::size_t size;
++        in >> size;
++        std::vector<T> vs;
++        vs.reserve(size);
++        for (std::size_t n = 0; n != size; ++n) {
++            T v;
++            in >> v;
++            vs.emplace_back(std::move(v));
++        }
++        return vs;
++    }
++};
++} // namespace bin
+diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
+new file mode 100644
+index 0000000..fe70a6a
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
+@@ -0,0 +1,102 @@
++/* Route-B preprocessing (see goodix_gm168_pp.h). */
++#include "goodix_gm168_pp.h"
++#include <string.h>
++
++#define W GM168_PP_W
++#define H GM168_PP_H
++#define N GM168_PP_N
++#define CLMP(v, a, b) ((v) < (a) ? (a) : ((v) > (b) ? (b) : (v)))
++#define EH 5
++
++static void
++bgsub (const uint16_t *raw, const uint16_t *bg, uint16_t *o)
++{
++  for (int i = 0; i < N; i++)
++    {
++      int d = (int) raw[i] - (int) bg[i] + 0x800;
++      o[i] = (uint16_t) CLMP (d, 0, 0xfff);
++    }
++}
++
++static void
++median3 (uint16_t *b)
++{
++  uint16_t t[N];
++  memcpy (t, b, sizeof t);
++  for (int y = 1; y < H - 1; y++)
++    for (int x = 1; x < W - 1; x++)
++      {
++        uint16_t w[9]; int n = 0;
++        for (int dy = -1; dy <= 1; dy++)
++          for (int dx = -1; dx <= 1; dx++)
++            w[n++] = t[(y + dy) * W + (x + dx)];
++        for (int i = 0; i < 9; i++)
++          for (int j = i + 1; j < 9; j++)
++            if (w[j] < w[i]) { uint16_t s = w[i]; w[i] = w[j]; w[j] = s; }
++        b[y * W + x] = w[4];
++      }
++}
++
++static void
++binom3 (const uint16_t *s, uint16_t *o)
++{
++  memcpy (o, s, sizeof (uint16_t) * N);
++  for (int y = 1; y < H - 1; y++)
++    for (int x = 1; x < W - 1; x++)
++      {
++        int v = s[(y - 1) * W + x - 1] + 2 * s[(y - 1) * W + x] + s[(y - 1) * W + x + 1]
++                + 2 * s[y * W + x - 1] + 4 * s[y * W + x] + 2 * s[y * W + x + 1]
++                + s[(y + 1) * W + x - 1] + 2 * s[(y + 1) * W + x] + s[(y + 1) * W + x + 1];
++        o[y * W + x] = (uint16_t) ((v + 8) >> 4);
++      }
++}
++
++static void
++env_h (const uint16_t *s, uint16_t *lo, uint16_t *hi)
++{
++  for (int y = 0; y < H; y++)
++    {
++      const uint16_t *r = s + y * W;
++      for (int x = 0; x < W; x++)
++        {
++          uint16_t L = 0xffff, Hh = 0;
++          for (int dx = -EH; dx <= EH; dx++)
++            { uint16_t v = r[CLMP (x + dx, 0, W - 1)]; if (v < L) L = v; if (v > Hh) Hh = v; }
++          lo[y * W + x] = L; hi[y * W + x] = Hh;
++        }
++    }
++}
++
++static void
++env_v (const uint16_t *s, uint16_t *lo, uint16_t *hi)
++{
++  for (int x = 0; x < W; x++)
++    for (int y = 0; y < H; y++)
++      {
++        uint16_t L = 0xffff, Hh = 0;
++        for (int dy = -EH; dy <= EH; dy++)
++          { uint16_t v = s[CLMP (y + dy, 0, H - 1) * W + x]; if (v < L) L = v; if (v > Hh) Hh = v; }
++        lo[y * W + x] = L; hi[y * W + x] = Hh;
++      }
++}
++
++void
++gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8)
++{
++  uint16_t src[N], sm[N], lh[N], hh[N], lv[N], hv[N];
++  bgsub (raw, bg, src);
++  median3 (src);
++  binom3 (src, sm);
++  env_h (sm, lh, hh);
++  env_v (sm, lv, hv);
++  for (int i = 0; i < N; i++)
++    { if (lh[i] < lv[i]) lv[i] = lh[i]; if (hh[i] > hv[i]) hv[i] = hh[i]; }
++  for (int i = 0; i < N; i++)
++    {
++      int den = (int) hv[i] - (int) lv[i];
++      if (den <= 0)
++        out8[i] = 0x80;
++      else
++        { int v = ((int) sm[i] - (int) lv[i]) * 255 / den; out8[i] = (uint8_t) (0xff - CLMP (v, 0, 255)); }
++    }
++}
+diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
+new file mode 100644
+index 0000000..52cc7ab
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
+@@ -0,0 +1,15 @@
++/*
++ * Route-B preprocessing: GM168SEC raw 16-bit frame + captured dark background ->
++ * 8-bit ridge image, the front-end validated for SIGFM in research/32–34
++ * (bg-subtract -> median -> binomial -> horizontal/vertical envelope -> local
++ * stretch). Identical math to the existing driver's pipeline and the hwtest tools.
++ */
++#pragma once
++#include <stdint.h>
++
++#define GM168_PP_W 64
++#define GM168_PP_H 80
++#define GM168_PP_N (GM168_PP_W * GM168_PP_H)
++
++/* raw/bg: GM168_PP_N uint16 (row-major, width 64). out8: GM168_PP_N uint8. */
++void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
+diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
+new file mode 100644
+index 0000000..0917692
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
+@@ -0,0 +1,2721 @@
++/*
++ * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * SEPARATE from the goodixgm168 FpImageDevice capture driver, which stays
++ * unchanged and is hardwired to NBIS/Bozorth — a matcher that cannot work on
++ * this sensor's 13 mm² frames (see that driver's README). This driver
++ * subclasses FpDevice so it can run the SIGFM SIFT matcher host-side and
++ * report verdicts through fpi_device_verify/identify_report, following the
++ * per-finger best-effort policy validated offline in research/34:
++ *
++ *   - quality-gated enrollment: capture GM168_SIGFM_NR_ENROLL presses, keep
++ *     the largest cluster whose members mutually match at Tgate, refuse the
++ *     finger if the cluster is smaller than minEnroll;
++ *   - verify at Tverify with the caller (fprintd/PAM) providing the retry
++ *     presses;
++ *   - templates are opaque SIGFM blobs in host storage (FPI_PRINT_RAW).
++ *
++ * The USB transport, TLS-PSK session, initialisation, calibration, finger
++ * detection, capture, re-arm and recovery sequences are ports of the state
++ * machines in goodixgm168/goodix_gm168.c, which is the authoritative,
++ * hardware-validated implementation. The wire protocol and TLS session code
++ * are shared outright (goodix_gm168_proto.c, goodix_gm168_tls.c). Only the
++ * already-established command set is used; nothing here writes persistent
++ * sensor state.
++ *
++ * Differences from the capture driver, deliberate:
++ *
++ *   - No NBIS image pipeline and no quality gate: SIGFM consumes the route-B
++ *     preprocessed frame (goodix_gm168_pp.c), the exact front-end the matcher
++ *     was validated with, and scores best-of-frames per press.
++ *   - Several frames are captured per press without re-arming in between,
++ *     matching hwtest/consistent-capture.c, which produced the validation
++ *     data.
++ *   - The sealed-key bootstrap (0xe4) is not duplicated here. If psk.bin is
++ *     missing, the operation fails with instructions; run the provisioning
++ *     bootstrap through the goodixgm168 driver or the hwtest tools once.
++ *   - Initialisation runs lazily before the first press of an operation, not
++ *     during open, so probe/list/delete stay fast. A failed first TLS
++ *     handshake (known to happen once after another OS used the sensor) is
++ *     retried once after a USB reset.
++ */
++
++#define FP_COMPONENT "goodixgm168sigfm"
++
++#include "drivers_api.h"
++
++#include "../goodixgm168/goodix_gm168_proto.h"
++#include "../goodixgm168/goodix_gm168_tls.h"
++#include "goodix_gm168_pp.h"
++#include "sigfm_engine.h"
++
++#include <gusb.h>
++#include <glib/gstdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++/* Number of dark frames averaged for the background reference. */
++#define GM168_BG_FRAMES                 5
++
++/* USB timeouts, identical to the capture driver. */
++#define GM168_USB_RX_TIMEOUT_MS         2000
++#define GM168_USB_RX_SHORT_TIMEOUT_MS   1000
++#define GM168_USB_RX_LONG_TIMEOUT_MS    3000
++#define GM168_USB_TX_TIMEOUT_MS         2000
++
++#define GM168_WAKEUP_DELAY_MS           50
++#define GM168_TLS_PUMP_DELAY_MS         10
++#define GM168_REARM_DELAY_MS            150
++
++#define GM168_USB_RX_RETRY_LIMIT        60
++#define GM168_TLS_RETRY_LIMIT           60
++#define GM168_CAP_RX_RETRIG_AFTER       2
++
++#define GM168_WAIT_LIFT_MAX_REARMS      1
++#define GM168_WAIT_LIFT_POLL_MS         300
++
++/* Wall-clock ceilings, identical to the capture driver. */
++#define GM168_INIT_DEADLINE_MS          10000
++#define GM168_CAPTURE_DEADLINE_MS       2000
++#define GM168_REARM_DEADLINE_MS         3000
++#define GM168_RECOVER_DEADLINE_MS       5000
++
++/*
++ * Frames captured per press, spaced like hwtest/consistent-capture.c (which
++ * paused 300 ms between grabs and never re-armed within a press). The
++ * validation set used 8 frames per press; frames within one press are nearly
++ * identical on this sensor (research: zero displacement, correlation > 0.999),
++ * so fewer frames keep enrollment bearable without changing the operating
++ * point. The engine scores best-of-frames either way.
++ *
++ * Verify and identify capture 8 frames — the research/34 validation count.
++ * Per-frame genuine scores within one press straddle the threshold (measured
++ * 48/29/76/63 on live hardware, research/36), so best-of-8 raises the genuine
++ * rate while impostor scores stay at zero. Enrollment keeps 4: its gate
++ * consumes one representative frame per press, and 14 presses at 8 frames
++ * would double an already long enrollment.
++ */
++#define GM168_SIGFM_FRAMES_PER_PRESS         4
++#define GM168_SIGFM_FRAMES_PER_PRESS_VERIFY  8
++#define GM168_SIGFM_FRAME_DELAY_MS           300
++
++/* Give up if this many presses in a row produce no SIFT keypoints at all. */
++#define GM168_SIGFM_MAX_EMPTY_PRESSES   5
++
++#define GM168_PSK_DIR_ENV       "FP_GOODIX_GM168_DIR"
++#define GM168_PSK_DIR_DEFAULT   "/etc/goodix-gm168"
++
++/*
++ * Adaptive gallery. Cross-sitting skin/posture drift is the dominant genuine
++ * failure mode on this 13 mm² sensor (research/37): probes match strongly in
++ * the enrollment sitting and near zero across sittings. Learn from use: a
++ * verify that scores far above the measured impostor ceiling (max 41 over
++ * 1170 cross-finger trials, historical worst 56) is genuine beyond doubt, so
++ * its representative template is appended to a sidecar gallery keyed to the
++ * enrolled template's hash. Near-duplicate probes (score above the redundancy
++ * bound) teach nothing and are skipped. The sidecar is capped, deleted
++ * whenever the enrollment changes, and removing the file resets learning.
++ */
++#define GM168_SIGFM_TADAPT           100
++#define GM168_SIGFM_ADAPT_REDUNDANT  1500
++#define GM168_SIGFM_ADAPT_MAX        24
++
++/*
++ * The operating point (thresholds) must scale with the SIGFM matcher
++ * parameters, which the vendored sigfm.cpp reads from SIGFM_DIST/LEN/ANG/
++ * MINMATCH at load time. Grid search over the cross-sitting dataset
++ * (research/37): at DIST=0.85 LEN=0.10 ANG=0.10 genuine cross-sitting scores
++ * inflate from 0-150 to 121-41563 (zeros eliminated) while the impostor
++ * ceiling moves 28 -> 751 over 1478 trials, so TVERIFY=1000 keeps measured
++ * FAR at 0 with roughly 2/3 of genuine presses above it. These env knobs let
++ * the whole operating point live in fprintd's environment during tuning.
++ */
++static int
++env_int (const char *key, int def)
++{
++  const char *v = g_getenv (key);
++
++  return v != NULL ? atoi (v) : def;
++}
++
++static int
++op_tverify (void) { return env_int ("GM168_TVERIFY", GM168_SIGFM_TVERIFY); }
++static int
++op_tgate (void) { return env_int ("GM168_TGATE", GM168_SIGFM_TGATE); }
++static int
++op_tadapt (void) { return env_int ("GM168_TADAPT", GM168_SIGFM_TADAPT); }
++static int
++op_tredundant (void) { return env_int ("GM168_TREDUNDANT",
++                                       GM168_SIGFM_ADAPT_REDUNDANT); }
++static int
++op_adapt_max (void) { return env_int ("GM168_ADAPT_MAX",
++                                      GM168_SIGFM_ADAPT_MAX); }
++#define GM168_ADAPT_ENV      "FP_GM168_SIGFM_ADAPT"
++#define GM168_ADAPT_DEFAULT  "/var/lib/fprint/goodix-gm168-adapt.bin"
++#define GM168_ADAPT_HDR_LEN  (4 + 4 + 64 + 4)   /* magic, version, sha hex, count */
++
++/*
++ * Diagnostic instrumentation (logging only, no behaviour change).
++ * FP_GM168_SIGFM_DUMP_DIR, when set, receives every decoded frame as
++ * <seq>-raw.bin (native-endian u16, 5120 px) and <seq>-pp.bin (u8, 5120 px)
++ * so a capture can be replayed through the offline SIGFM pipeline.
++ */
++static void
++dbg_stats16 (const char *tag, const guint16 *buf, int n)
++{
++  guint mn = G_MAXUINT16, mx = 0;
++  guint64 sum = 0;
++  int nonzero = 0;
++
++  for (int i = 0; i < n; i++)
++    {
++      if (buf[i] < mn) mn = buf[i];
++      if (buf[i] > mx) mx = buf[i];
++      sum += buf[i];
++      if (buf[i] != 0) nonzero++;
++    }
++  fp_info ("stats16 %s: min %u max %u mean %.1f nonzero %d/%d",
++           tag, mn, mx, (double) sum / n, nonzero, n);
++}
++
++static void
++dbg_stats8 (const char *tag, const guint8 *buf, int n)
++{
++  guint mn = G_MAXUINT8, mx = 0;
++  guint64 sum = 0;
++  int nonzero = 0;
++
++  for (int i = 0; i < n; i++)
++    {
++      if (buf[i] < mn) mn = buf[i];
++      if (buf[i] > mx) mx = buf[i];
++      sum += buf[i];
++      if (buf[i] != 0) nonzero++;
++    }
++  fp_info ("stats8 %s: min %u max %u mean %.1f nonzero %d/%d",
++           tag, mn, mx, (double) sum / n, nonzero, n);
++}
++
++static void
++dbg_dump_frame (int seq, const char *kind, gconstpointer data, gsize len)
++{
++  const char *dir = g_getenv ("FP_GM168_SIGFM_DUMP_DIR");
++  g_autofree char *path = NULL;
++
++  if (dir == NULL)
++    return;
++
++  /* The daemon exits between attempts and the sequence counter restarts, so
++   * key the file names by PID to keep every session's frames. */
++  g_mkdir_with_parents (dir, 0700);
++  path = g_strdup_printf ("%s/%ld-%03d-%s.bin", dir, (long) getpid (), seq,
++                          kind);
++  if (!g_file_set_contents (path, data, len, NULL))
++    fp_warn ("could not dump frame to %s", path);
++}
++
++/*
++ * Initialisation: wake, reset, TLS handshake, sensor parameters, dark-frame
++ * calibration, arming of finger detection. A port of the capture driver's
++ * INIT machine, minus the sealed-key bootstrap.
++ */
++enum init_states {
++  INIT_WAKEUP = 0,
++  INIT_WAKEUP_DELAY,
++  INIT_RESET,
++  INIT_RESET_ACK,
++  INIT_VERSION,
++  INIT_VERSION_ACK,
++  INIT_TLS_START,
++  INIT_TLS_START_ACK,
++  INIT_TLS_RX,
++  INIT_TLS_DELAY,
++  INIT_TLS_TX_PULL,
++  INIT_SET_PARAM,
++  INIT_SET_PARAM_ACK,
++  INIT_SESSION,
++  INIT_SESSION_ACK,
++  INIT_READ_REG,
++  INIT_READ_REG_ACK,
++  INIT_ARM,
++  INIT_ARM_ACK,
++  INIT_FDT,
++  INIT_FDT_ACK,
++  INIT_BG_TRIG,
++  INIT_BG_RX,
++  INIT_BG_PROCESS,
++  INIT_BG_LOOP_CHECK,
++  INIT_BG_REARM_34_1,
++  INIT_BG_REARM_34_1_ACK,
++  INIT_BG_REARM_34_2,
++  INIT_BG_REARM_34_2_ACK,
++  INIT_BG_REARM_DELAY,
++  INIT_BG_REARM_AE,
++  INIT_BG_REARM_AE_ACK,
++  INIT_BG_REARM_32,
++  INIT_BG_REARM_32_ACK,
++  INIT_NUM_STATES
++};
++
++/*
++ * One press: optional resynchronisation (the capture driver's RECOVER
++ * sequence, run when the previous operation ended in an error), wait for a
++ * touch, capture the frames, then re-arm detection and wait for the lift so
++ * that two frames of one physical press can never count as two presses.
++ */
++enum press_states {
++  PRESS_RECOVER_SESSION = 0,
++  PRESS_RECOVER_SESSION_ACK,
++  PRESS_RECOVER_ARM,
++  PRESS_RECOVER_ARM_ACK,
++  PRESS_RECOVER_FDT,
++  PRESS_RECOVER_FDT_ACK,
++  PRESS_RECOVER_34_1,
++  PRESS_RECOVER_34_1_ACK,
++  PRESS_RECOVER_34_2,
++  PRESS_RECOVER_34_2_ACK,
++  PRESS_RECOVER_DELAY,
++  PRESS_RECOVER_AE,
++  PRESS_RECOVER_AE_ACK,
++  PRESS_RECOVER_32,
++  PRESS_RECOVER_32_ACK,
++  PRESS_POLL,
++  PRESS_TRIG,
++  PRESS_RX,
++  PRESS_PROCESS,
++  PRESS_FRAME_DELAY,
++  PRESS_REARM_34_1,
++  PRESS_REARM_34_1_ACK,
++  PRESS_REARM_34_2,
++  PRESS_REARM_34_2_ACK,
++  PRESS_REARM_DELAY,
++  PRESS_REARM_AE,
++  PRESS_REARM_AE_ACK,
++  PRESS_REARM_32,
++  PRESS_REARM_32_ACK,
++  PRESS_WAIT_LIFT,
++  PRESS_NUM_STATES
++};
++
++struct _FpiDeviceGoodixGm168Sigfm
++{
++  FpDevice        parent;
++
++  GoodixGm168Tls  tls;
++
++  /* Decrypted image data for the frame currently being assembled. */
++  guint8         *img_buf;
++  gsize           img_len;
++  gsize           img_cap;
++  /* Raw bytes read from the bulk IN endpoint, awaiting packet framing. */
++  GByteArray     *stitch_buf;
++  /* Scratch space for TLS plaintext, sized for one bulk read. */
++  guint8         *tls_dec_buf;
++
++  int             tls_retry;
++  int             ack_retry;
++  int             capture_rx_timeouts;
++  int             init_attempts;
++
++  gboolean        device_removed;
++  /* TRUE once initialisation, calibration and the first arm completed. */
++  gboolean        session_ready;
++  /* TRUE when the previous operation ended in an error: the next press runs
++   * the resynchronisation sequence first. */
++  gboolean        needs_recover;
++
++  /* Averaged dark reference, or NULL until calibration completes. */
++  guint16        *background;
++  /* The individual dark frames, kept so contaminated ones (a finger resting
++   * on the sensor during calibration) can be discarded before averaging. */
++  guint16        *bg_frame[GM168_BG_FRAMES];
++  int             bg_frames_captured;
++  int             bg_retries;
++
++  /* Deadline for the state machine that is currently running, or 0. */
++  gint64          ssm_deadline_us;
++
++  /* The press currently being captured. */
++  SigfmPress     *cur_press;
++  int             frames_done;
++  /* Frames of the current press that actually contain a finger. */
++  int             finger_frames;
++  /* Running best score of the current verify press (incremental scoring). */
++  int             press_score;
++  /* TRUE once the verify verdict has been reported mid-press (early exit). */
++  gboolean        verify_reported;
++
++  /* Lift-detection bookkeeping, see the capture driver's RearmData. */
++  gboolean        lift_consumed_touch;
++  int             lift_rearm_count;
++  gboolean        lift_rearm_only;
++
++  /* Enrollment in progress. */
++  SigfmPress     *presses[GM168_SIGFM_NR_ENROLL];
++  int             nr_presses;
++  int             empty_presses;
++
++  /* Verification in progress. */
++  SigfmGallery   *gallery;
++  /* sha256 hex of the loaded template blob (keys the adaptive sidecar). */
++  char           *gallery_sha;
++  /* Learned templates currently in the gallery. */
++  int             adapt_count;
++};
++
++G_DECLARE_FINAL_TYPE (FpiDeviceGoodixGm168Sigfm, fpi_device_goodixgm168sigfm,
++                      FPI, DEVICE_GOODIXGM168SIGFM, FpDevice)
++G_DEFINE_TYPE (FpiDeviceGoodixGm168Sigfm, fpi_device_goodixgm168sigfm,
++               FP_TYPE_DEVICE)
++
++static void start_press (FpiDeviceGoodixGm168Sigfm *self);
++static void op_fail (FpiDeviceGoodixGm168Sigfm *self,
++                     GError                    *error);
++static int adapt_append (const char   *sha_hex,
++                         const guint8 *tmpl,
++                         guint32       tlen);
++
++/* ------------------------------------------------------------------------
++ * Pre-shared key
++ * ---------------------------------------------------------------------- */
++
++static char *
++psk_dir (void)
++{
++  const char *dir = g_getenv (GM168_PSK_DIR_ENV);
++
++  return g_strdup (dir != NULL ? dir : GM168_PSK_DIR_DEFAULT);
++}
++
++static gboolean
++load_psk (FpiDeviceGoodixGm168Sigfm *self)
++{
++  g_autofree char *dir = psk_dir ();
++  g_autofree char *path = g_build_filename (dir, "psk.bin", NULL);
++  g_autofree gchar *buf = NULL;
++  g_autoptr(GError) error = NULL;
++  gsize len = 0;
++
++  if (!g_file_get_contents (path, &buf, &len, &error))
++    {
++      if (!g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
++        fp_warn ("cannot read %s: %s", path, error->message);
++
++      return FALSE;
++    }
++
++  if (len != GOODIX_GM168_PSK_LEN)
++    {
++      fp_warn ("%s has wrong size %" G_GSIZE_FORMAT ", expected %d",
++               path, len, GOODIX_GM168_PSK_LEN);
++      return FALSE;
++    }
++
++  goodix_gm168_tls_set_psk (&self->tls, (const guint8 *) buf, len);
++  fp_dbg ("pre-shared key loaded from %s", path);
++
++  return TRUE;
++}
++
++/* ------------------------------------------------------------------------
++ * Shared transport helpers, ported from goodix_gm168.c
++ *
++ * The one semantic difference: this driver runs everything inside FpDevice
++ * actions, so a cancelled transfer must fail the state machine (the action
++ * has to complete with the cancellation error) instead of being swallowed
++ * the way the image-device model allows.
++ * ---------------------------------------------------------------------- */
++
++static void
++append_decrypted (FpiDeviceGoodixGm168Sigfm *self,
++                  const guint8              *data,
++                  gsize                      len)
++{
++  if (self->img_len + len > self->img_cap)
++    {
++      gsize needed = self->img_len + len;
++      gsize new_cap = self->img_cap == 0 ? 65536 : self->img_cap * 2;
++
++      self->img_buf = g_realloc (self->img_buf, MAX (new_cap, needed));
++      self->img_cap = MAX (new_cap, needed);
++    }
++
++  memcpy (self->img_buf + self->img_len, data, len);
++  self->img_len += len;
++}
++
++static gboolean
++handle_fatal_usb_error (FpiDeviceGoodixGm168Sigfm *self,
++                        FpiSsm                    *ssm,
++                        GError                   **error,
++                        const char                *where)
++{
++  if (error == NULL || *error == NULL)
++    return FALSE;
++
++  if (!g_error_matches (*error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
++    return FALSE;
++
++  fp_warn ("%s: device disappeared", where);
++  self->device_removed = TRUE;
++  self->session_ready = FALSE;
++  fpi_ssm_mark_failed (ssm,
++                       fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED,
++                                                 "device disappeared during %s: %s",
++                                                 where, (*error)->message));
++  g_clear_error (error);
++
++  return TRUE;
++}
++
++static void
++ssm_deadline_set (FpiDeviceGoodixGm168Sigfm *self,
++                  guint                      ms)
++{
++  self->ssm_deadline_us = ms > 0
++                          ? g_get_monotonic_time () + (gint64) ms * G_TIME_SPAN_MILLISECOND
++                          : 0;
++}
++
++static gboolean
++ssm_deadline_expired (FpiDeviceGoodixGm168Sigfm *self,
++                      FpiSsm                    *ssm,
++                      const char                *name)
++{
++  if (self->ssm_deadline_us == 0)
++    return FALSE;
++  if (g_get_monotonic_time () < self->ssm_deadline_us)
++    return FALSE;
++
++  fp_warn ("%s state machine exceeded its deadline", name);
++  self->ssm_deadline_us = 0;
++  fpi_ssm_mark_failed (ssm,
++                       fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                 "%s state machine exceeded its deadline",
++                                                 name));
++
++  return TRUE;
++}
++
++static void
++ssm_advance_cb (FpDevice *device,
++                gpointer  user_data)
++{
++  fpi_ssm_next_state (user_data);
++}
++
++static gboolean
++feed_tls_from_buffer (FpiDeviceGoodixGm168Sigfm *self,
++                      const guint8              *buf,
++                      gsize                      len,
++                      GError                   **error)
++{
++  gsize offset = 0;
++
++  while (offset + 4 <= len)
++    {
++      guint8 type = buf[offset];
++      guint16 inner_len = (guint16) buf[offset + 1] |
++                          ((guint16) buf[offset + 2] << 8);
++      gsize pkt_len = (gsize) 4 + inner_len;
++
++      if (inner_len == 0 || offset + pkt_len > len)
++        break;
++
++      if (type == GOODIX_GM168_PKT_TLS)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = goodix_gm168_decode_tls (buf + offset, pkt_len,
++                                                       &tls_len);
++
++          if (tls != NULL && tls_len > 0 &&
++              !goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++            return FALSE;
++        }
++      else if (type == GOODIX_GM168_PKT_IMG)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = goodix_gm168_decode_img (buf + offset, pkt_len,
++                                                       &tls_len);
++
++          if (tls != NULL && tls_len > 0 &&
++              !goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++            return FALSE;
++        }
++      else if (type != GOODIX_GM168_PKT_CMD)
++        {
++          break;
++        }
++
++      offset += pkt_len;
++    }
++
++  return TRUE;
++}
++
++static gboolean
++consume_image_packets (FpiDeviceGoodixGm168Sigfm *self,
++                       GError                   **error)
++{
++  GByteArray *sb = self->stitch_buf;
++
++  while (sb->len > 0)
++    {
++      guint8 type = sb->data[0];
++      guint16 inner_len;
++      guint32 pkt_len;
++
++      if (sb->len < 4)
++        break;
++
++      inner_len = (guint16) sb->data[1] | ((guint16) sb->data[2] << 8);
++      pkt_len = 4u + inner_len;
++
++      if (type != GOODIX_GM168_PKT_TLS && type != GOODIX_GM168_PKT_IMG &&
++          type != GOODIX_GM168_PKT_CMD)
++        {
++          fp_dbg ("unexpected packet type 0x%02x, resynchronising", type);
++          g_byte_array_remove_range (sb, 0, 1);
++          continue;
++        }
++
++      if (inner_len == 0 || sb->len < pkt_len)
++        break;
++
++      if (type != GOODIX_GM168_PKT_CMD)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = type == GOODIX_GM168_PKT_TLS
++                              ? goodix_gm168_decode_tls (sb->data, pkt_len, &tls_len)
++                              : goodix_gm168_decode_img (sb->data, pkt_len, &tls_len);
++
++          if (tls != NULL && tls_len > 0)
++            {
++              gssize decrypted;
++
++              if (!goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++                return FALSE;
++
++              decrypted = goodix_gm168_tls_recv (&self->tls, self->tls_dec_buf,
++                                                 GOODIX_GM168_EP_IN_SIZE, error);
++              if (decrypted < 0)
++                return FALSE;
++              if (decrypted > 0)
++                append_decrypted (self, self->tls_dec_buf, (gsize) decrypted);
++            }
++        }
++
++      g_byte_array_remove_range (sb, 0, pkt_len);
++
++      if (self->img_len >= (gsize) GOODIX_GM168_FRAME_SIZE)
++        return TRUE;
++    }
++
++  return self->img_len >= (gsize) GOODIX_GM168_FRAME_SIZE;
++}
++
++static FpiUsbTransfer *
++new_bulk_in_transfer (FpDevice *device,
++                      FpiSsm   *ssm)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++
++  fpi_usb_transfer_fill_bulk (transfer, GOODIX_GM168_EP_IN,
++                              GOODIX_GM168_EP_IN_SIZE);
++  fpi_usb_transfer_set_short_error (transfer, FALSE);
++  transfer->ssm = ssm;
++
++  return transfer;
++}
++
++static void ack_cb (FpiUsbTransfer *transfer,
++                    FpDevice       *device,
++                    gpointer        user_data,
++                    GError         *error);
++
++static gboolean
++ack_resubmit_or_fail (FpiDeviceGoodixGm168Sigfm *self,
++                      FpDevice                  *device,
++                      FpiSsm                    *ssm,
++                      const char                *reason)
++{
++  FpiUsbTransfer *transfer;
++
++  if (++self->ack_retry > GM168_USB_RX_RETRY_LIMIT)
++    {
++      fpi_ssm_mark_failed (ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "sensor stuck (%s): %d reads made no progress",
++                                                     reason, self->ack_retry));
++      return FALSE;
++    }
++
++  transfer = new_bulk_in_transfer (device, ssm);
++  fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                           fpi_device_get_cancellable (device), ack_cb, NULL);
++
++  return TRUE;
++}
++
++static void
++ack_cb (FpiUsbTransfer *transfer,
++        FpDevice       *device,
++        gpointer        user_data,
++        GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) tls_error = NULL;
++  guint8 type;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "command ACK"))
++        return;
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (transfer->actual_length == 0)
++    {
++      ack_resubmit_or_fail (self, device, transfer->ssm, "empty packet");
++      return;
++    }
++
++  type = transfer->buffer[0];
++
++  if (type == GOODIX_GM168_PKT_CMD)
++    {
++      if (transfer->actual_length >= 5 &&
++          transfer->buffer[4] != GOODIX_GM168_PKT_TLS)
++        {
++          fp_dbg ("draining trailing ACK for command 0x%02x", transfer->buffer[4]);
++          ack_resubmit_or_fail (self, device, transfer->ssm, "trailing ACK");
++          return;
++        }
++
++      if (transfer->actual_length >= 9)
++        fp_dbg ("acknowledged command 0x%02x with status 0x%02x",
++                transfer->buffer[7], transfer->buffer[8]);
++
++      if (transfer->actual_length >= 9 &&
++          transfer->buffer[8] == GOODIX_GM168_STATUS_BAD_CMD)
++        {
++          fpi_ssm_mark_failed (transfer->ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "sensor rejected command 0x%02x",
++                                                         transfer->buffer[7]));
++          return;
++        }
++    }
++  else if (type != GOODIX_GM168_PKT_IMG)
++    {
++      if (!feed_tls_from_buffer (self, transfer->buffer,
++                                 transfer->actual_length, &tls_error))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++          return;
++        }
++
++      ack_resubmit_or_fail (self, device, transfer->ssm, "non-ACK packet");
++      return;
++    }
++
++  if (!feed_tls_from_buffer (self, transfer->buffer, transfer->actual_length,
++                             &tls_error))
++    {
++      fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++      return;
++    }
++
++  self->ack_retry = 0;
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++send_cmd_cb (FpiUsbTransfer *transfer,
++             FpDevice       *device,
++             gpointer        user_data,
++             GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "command send"))
++        return;
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++send_cmd (FpiSsm       *ssm,
++          FpDevice     *device,
++          guint8        cmd,
++          const guint8 *payload,
++          guint16       payload_len)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++  guint32 pkt_len = 0;
++  guint8 *pkt = goodix_gm168_encode_cmd (cmd, payload, payload_len, &pkt_len);
++
++  fpi_usb_transfer_fill_bulk_full (transfer, GOODIX_GM168_EP_OUT, pkt, pkt_len,
++                                   g_free);
++  transfer->ssm = ssm;
++  fpi_usb_transfer_submit (transfer, GM168_USB_TX_TIMEOUT_MS,
++                           fpi_device_get_cancellable (device), send_cmd_cb,
++                           NULL);
++}
++
++static void
++recv_ack (FpiSsm   *ssm,
++          FpDevice *device,
++          guint     timeout_ms)
++{
++  FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++  fpi_usb_transfer_submit (transfer, timeout_ms,
++                           fpi_device_get_cancellable (device), ack_cb, NULL);
++}
++
++/* ------------------------------------------------------------------------
++ * Initialisation state machine (port of the capture driver's INIT)
++ * ---------------------------------------------------------------------- */
++
++static void
++clear_bg_frames (FpiDeviceGoodixGm168Sigfm *self)
++{
++  for (int f = 0; f < GM168_BG_FRAMES; f++)
++    g_clear_pointer (&self->bg_frame[f], g_free);
++  self->bg_frames_captured = 0;
++}
++
++/*
++ * Persisted dark reference. A finger resting on the sensor while the device
++ * is claimed (the lock-screen norm) contaminates every dark frame of that
++ * session's calibration; the previous session's clean reference is then the
++ * only usable one. The dark reference is stable across sessions (measured
++ * r = 0.9998 against the vendor's stored table), so reusing it is sound.
++ * fprintd runs with ProtectSystem=strict; StateDirectory keeps
++ * /var/lib/fprint writable. A failed write is logged and ignored.
++ */
++#define GM168_BG_CACHE_ENV     "FP_GM168_SIGFM_BG_CACHE"
++#define GM168_BG_CACHE_DEFAULT "/var/lib/fprint/goodix-gm168-bg.bin"
++
++static char *
++bg_cache_path (void)
++{
++  const char *p = g_getenv (GM168_BG_CACHE_ENV);
++
++  return g_strdup (p != NULL ? p : GM168_BG_CACHE_DEFAULT);
++}
++
++static double
++frame_mean (const guint16 *frame)
++{
++  guint64 sum = 0;
++
++  for (int i = 0; i < GOODIX_GM168_IMG_PIXELS; i++)
++    sum += frame[i];
++
++  return (double) sum / GOODIX_GM168_IMG_PIXELS;
++}
++
++/* Returns the cached dark reference (caller frees), or NULL. */
++static guint16 *
++bg_cache_load (void)
++{
++  g_autofree char *path = bg_cache_path ();
++  g_autofree gchar *buf = NULL;
++  gsize len = 0;
++
++  if (!g_file_get_contents (path, &buf, &len, NULL))
++    return NULL;
++  if (len != (gsize) GOODIX_GM168_IMG_PIXELS * sizeof (guint16))
++    {
++      fp_warn ("dark-reference cache %s has wrong size, ignoring", path);
++      return NULL;
++    }
++
++  return g_memdup2 (buf, len);
++}
++
++static void
++bg_cache_save (const guint16 *background)
++{
++  g_autofree char *path = bg_cache_path ();
++  g_autoptr(GError) error = NULL;
++
++  if (!g_file_set_contents (path, (const char *) background,
++                            GOODIX_GM168_IMG_PIXELS * sizeof (guint16), &error))
++    fp_warn ("could not save the dark reference to %s: %s", path,
++             error->message);
++}
++
++static void
++bg_retry_cb (FpDevice *device,
++             gpointer  user_data)
++{
++  fpi_ssm_jump_to_state (user_data, INIT_BG_TRIG);
++}
++
++static void
++tls_rx_cb (FpiUsbTransfer *transfer,
++           FpDevice       *device,
++           gpointer        user_data,
++           GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) tls_error = NULL;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "handshake read"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          fpi_ssm_jump_to_state (transfer->ssm,
++                                 goodix_gm168_tls_handshake_done (&self->tls)
++                                 ? INIT_SET_PARAM : INIT_TLS_RX);
++          return;
++        }
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (transfer->actual_length > 0 &&
++      !feed_tls_from_buffer (self, transfer->buffer, transfer->actual_length,
++                             &tls_error))
++    {
++      fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++      return;
++    }
++
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++tls_tx_cb (FpiUsbTransfer *transfer,
++           FpDevice       *device,
++           gpointer        user_data,
++           GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "handshake send"))
++        return;
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  /* Keep draining until OpenSSL has nothing more to send. */
++  fpi_ssm_jump_to_state (transfer->ssm, INIT_TLS_TX_PULL);
++}
++
++static void
++bg_rx_cb (FpiUsbTransfer *transfer,
++          FpDevice       *device,
++          gpointer        user_data,
++          GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  FpiUsbTransfer *next;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "calibration read"))
++        return;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, error);
++          return;
++        }
++
++      if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        fp_warn ("calibration read failed: %s", error->message);
++
++      g_error_free (error);
++    }
++  else if (transfer->actual_length > 0)
++    {
++      g_byte_array_append (self->stitch_buf, transfer->buffer,
++                           transfer->actual_length);
++    }
++
++  if (self->stitch_buf->len >= (gsize) GOODIX_GM168_FRAME_SIZE)
++    {
++      self->ack_retry = 0;
++      fpi_ssm_next_state (transfer->ssm);
++      return;
++    }
++
++  fp_dbg ("calibration frame: %u of %d bytes so far",
++          self->stitch_buf->len, GOODIX_GM168_FRAME_SIZE);
++
++  /* This callback re-arms itself without advancing the state machine, so the
++   * deadline check at the top of the state handler is never reached while a
++   * frame fails to arrive. */
++  if (ssm_deadline_expired (self, transfer->ssm, "calibration"))
++    return;
++
++  if (++self->ack_retry > GM168_USB_RX_RETRY_LIMIT)
++    {
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "calibration stalled with %u of %d bytes",
++                                                     self->stitch_buf->len,
++                                                     GOODIX_GM168_FRAME_SIZE));
++      return;
++    }
++
++  next = new_bulk_in_transfer (device, transfer->ssm);
++  fpi_usb_transfer_submit (next, GM168_USB_RX_TIMEOUT_MS,
++                           fpi_device_get_cancellable (device), bg_rx_cb, NULL);
++}
++
++static void
++init_run_state (FpiSsm   *ssm,
++                FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) error = NULL;
++
++  if (ssm_deadline_expired (self, ssm, "initialisation"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case INIT_WAKEUP:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_WAKEUP, NULL, 0);
++      break;
++
++    case INIT_WAKEUP_DELAY:
++      fpi_device_add_timeout (device, GM168_WAKEUP_DELAY_MS, ssm_advance_cb,
++                              ssm, NULL);
++      break;
++
++    case INIT_RESET:
++      {
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_RESET_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_VERSION:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_VERSION, NULL, 0);
++      break;
++
++    case INIT_VERSION_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_TLS_START:
++      {
++        const guint8 payload[] = { 0x00, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_TLS_START, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_TLS_START_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_TLS_RX:
++      if (goodix_gm168_tls_handshake_done (&self->tls))
++        {
++          self->tls_retry = 0;
++          fpi_ssm_jump_to_state (ssm, INIT_SET_PARAM);
++        }
++      else if (++self->tls_retry > GM168_TLS_RETRY_LIMIT)
++        {
++          fpi_ssm_mark_failed (ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "TLS handshake did not complete after %d round trips",
++                                                         GM168_TLS_RETRY_LIMIT));
++        }
++      else
++        {
++          FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++          fpi_usb_transfer_submit (transfer, GM168_USB_RX_SHORT_TIMEOUT_MS,
++                                   fpi_device_get_cancellable (device),
++                                   tls_rx_cb, NULL);
++        }
++      break;
++
++    case INIT_TLS_DELAY:
++      /* Paces the handshake; the firmware drops records that arrive back to
++       * back too quickly. */
++      fpi_device_add_timeout (device, GM168_TLS_PUMP_DELAY_MS, ssm_advance_cb,
++                              ssm, NULL);
++      break;
++
++    case INIT_TLS_TX_PULL:
++      {
++        gsize pending = goodix_gm168_tls_pull (&self->tls, self->tls_dec_buf,
++                                               GOODIX_GM168_EP_IN_SIZE);
++
++        if (pending > 0)
++          {
++            FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++            guint32 pkt_len = 0;
++            guint8 *pkt = goodix_gm168_encode_tls (self->tls_dec_buf,
++                                                   (guint16) pending, &pkt_len);
++
++            fpi_usb_transfer_fill_bulk_full (transfer, GOODIX_GM168_EP_OUT, pkt,
++                                             pkt_len, g_free);
++            transfer->ssm = ssm;
++            fpi_usb_transfer_submit (transfer, GM168_USB_TX_TIMEOUT_MS,
++                                     fpi_device_get_cancellable (device),
++                                     tls_tx_cb, NULL);
++          }
++        else if (goodix_gm168_tls_handshake_done (&self->tls))
++          {
++            self->tls_retry = 0;
++            fpi_ssm_jump_to_state (ssm, INIT_SET_PARAM);
++          }
++        else
++          {
++            fpi_ssm_jump_to_state (ssm, INIT_TLS_RX);
++          }
++      }
++      break;
++
++    case INIT_SET_PARAM:
++      /* The sensor returns no image data until its registers have been
++       * configured. */
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SET_PARAM,
++                goodix_gm168_set_param, goodix_gm168_set_param_len);
++      break;
++
++    case INIT_SET_PARAM_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_SESSION:
++      {
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_SESSION_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_READ_REG:
++      {
++        /* Part of the sequence the sensor expects; the value is unused. */
++        const guint8 payload[] = { 0x00, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_READ_REG, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_READ_REG_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_ARM:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_ARM_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_FDT:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case INIT_FDT_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_LONG_TIMEOUT_MS);
++      break;
++
++    case INIT_BG_TRIG:
++      self->img_len = 0;
++      g_byte_array_set_size (self->stitch_buf, 0);
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SCAN_TRIGGER,
++                goodix_gm168_capture_payload, goodix_gm168_capture_payload_len);
++      break;
++
++    case INIT_BG_RX:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                                 fpi_device_get_cancellable (device),
++                                 bg_rx_cb, NULL);
++      }
++      break;
++
++    case INIT_BG_PROCESS:
++      if (!consume_image_packets (self, &error))
++        {
++          if (error != NULL)
++            {
++              fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
++              break;
++            }
++
++          fpi_ssm_jump_to_state (ssm, INIT_BG_RX);
++          break;
++        }
++
++      {
++        guint16 frame[GOODIX_GM168_IMG_PIXELS];
++
++        if (goodix_gm168_decode_frame (self->img_buf, self->img_len, frame))
++          {
++            g_free (self->bg_frame[self->bg_frames_captured]);
++            self->bg_frame[self->bg_frames_captured] =
++              g_memdup2 (frame, sizeof (frame));
++            self->bg_frames_captured++;
++          }
++        else
++          {
++            fp_warn ("could not decode calibration frame");
++          }
++
++        self->img_len = 0;
++        fpi_ssm_next_state (ssm);
++      }
++      break;
++
++    case INIT_BG_LOOP_CHECK:
++      /* Fast path: when the first dark frame confirms the persisted
++       * reference (within 2%), skip the remaining four frames and use the
++       * cache — saves most of the calibration time on every claim. */
++      if (self->bg_frames_captured == 1 && self->bg_retries == 0)
++        {
++          g_autofree guint16 *cache = bg_cache_load ();
++
++          if (cache != NULL)
++            {
++              double m1 = frame_mean (self->bg_frame[0]);
++              double mc = frame_mean (cache);
++
++              if (ABS (m1 - mc) <= 0.02 * mc)
++                {
++                  fp_dbg ("first dark frame (mean %.1f) confirms the cached "
++                          "reference (mean %.1f), skipping full calibration",
++                          m1, mc);
++                  g_free (self->background);
++                  self->background = g_steal_pointer (&cache);
++                  dbg_stats16 ("calibration-background", self->background,
++                               GOODIX_GM168_IMG_PIXELS);
++                  clear_bg_frames (self);
++                  fpi_ssm_next_state (ssm);
++                  break;
++                }
++            }
++        }
++
++      /* Re-arming must not happen between dark frames: it moves the sensor
++       * into its wait-for-touch state, after which a direct scan trigger
++       * never answers. The re-arm chain below runs exactly once. */
++      if (self->bg_frames_captured < GM168_BG_FRAMES)
++        {
++          fpi_ssm_jump_to_state (ssm, INIT_BG_TRIG);
++        }
++      else
++        {
++          /*
++           * A finger resting on the sensor during calibration contaminates
++           * the dark reference and destroys matching for the whole session
++           * (route-B subtracts it from every frame). A finger always LOWERS
++           * a dark frame's mean (measured: clean ~2360-2371, touched ~1592),
++           * so the highest-mean frame is the cleanest one available — anchor
++           * on the maximum, never on a majority vote, which a finger held
++           * down for most of the calibration would win. If even the maximum
++           * is well below the persisted reference from an earlier clean
++           * session, every frame is contaminated: use the cached reference.
++           */
++          double mean[GM168_BG_FRAMES], anchor = 0;
++          gboolean valid[GM168_BG_FRAMES];
++          int nvalid = 0;
++          g_autofree guint16 *cache = bg_cache_load ();
++
++          for (int f = 0; f < GM168_BG_FRAMES; f++)
++            {
++              mean[f] = frame_mean (self->bg_frame[f]);
++              if (mean[f] > anchor)
++                anchor = mean[f];
++            }
++
++          for (int f = 0; f < GM168_BG_FRAMES; f++)
++            {
++              valid[f] = mean[f] >= 0.95 * anchor;
++              if (valid[f])
++                nvalid++;
++              else
++                fp_warn ("calibration frame %d rejected: mean %.1f vs max %.1f "
++                         "(finger on the sensor during calibration?)",
++                         f, mean[f], anchor);
++            }
++
++          if (cache != NULL && anchor < 0.95 * frame_mean (cache))
++            {
++              fp_warn ("all calibration frames contaminated (max mean %.1f vs "
++                       "cached reference %.1f); using the cached dark reference",
++                       anchor, frame_mean (cache));
++              g_free (self->background);
++              self->background = g_steal_pointer (&cache);
++            }
++          else
++            {
++              guint16 *background;
++
++              /* Without a cached reference we cannot tell a partially
++               * contaminated set from a clean one; give the finger one
++               * chance to lift and seed a fully clean cache. */
++              if (nvalid < GM168_BG_FRAMES && cache == NULL &&
++                  self->bg_retries == 0)
++                {
++                  self->bg_retries++;
++                  self->bg_frames_captured = 0;
++                  fp_warn ("calibration partially contaminated (%d of %d clean) "
++                           "with no cached reference, retrying once",
++                           nvalid, GM168_BG_FRAMES);
++                  fpi_device_add_timeout (device, 500, bg_retry_cb, ssm, NULL);
++                  break;
++                }
++
++              background = g_new (guint16, GOODIX_GM168_IMG_PIXELS);
++              for (int i = 0; i < GOODIX_GM168_IMG_PIXELS; i++)
++                {
++                  guint32 sum = 0;
++
++                  for (int f = 0; f < GM168_BG_FRAMES; f++)
++                    if (valid[f])
++                      sum += self->bg_frame[f][i];
++                  background[i] = (guint16) (sum / (guint32) nvalid);
++                }
++
++              g_free (self->background);
++              self->background = background;
++              fp_dbg ("averaged %d of %d calibration frames", nvalid,
++                      GM168_BG_FRAMES);
++
++              /* Only a unanimous clean set may become the persisted
++               * reference. */
++              if (nvalid == GM168_BG_FRAMES)
++                bg_cache_save (background);
++            }
++
++          dbg_stats16 ("calibration-background", self->background,
++                       GOODIX_GM168_IMG_PIXELS);
++          dbg_dump_frame (0, "background", self->background,
++                          GOODIX_GM168_IMG_PIXELS * sizeof (guint16));
++
++          clear_bg_frames (self);
++          fpi_ssm_next_state (ssm);
++        }
++      break;
++
++    case INIT_BG_REARM_34_1:
++    case INIT_BG_REARM_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case INIT_BG_REARM_34_1_ACK:
++    case INIT_BG_REARM_34_2_ACK:
++    case INIT_BG_REARM_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case INIT_BG_REARM_DELAY:
++      fpi_device_add_timeout (device, GM168_REARM_DELAY_MS, ssm_advance_cb, ssm,
++                              NULL);
++      break;
++
++    case INIT_BG_REARM_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_BG_REARM_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case INIT_BG_REARM_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++static void start_init_ssm (FpiDeviceGoodixGm168Sigfm *self);
++
++static void
++init_completed (FpiSsm   *ssm,
++                FpDevice *device,
++                GError   *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  self->ssm_deadline_us = 0;
++
++  if (error != NULL)
++    {
++      /* The first handshake after another operating system has used the
++       * sensor is known to fail once (bad-record-mac); retry once from a
++       * fresh USB reset before giving up. */
++      if (self->init_attempts < 2 &&
++          !self->device_removed &&
++          !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          GUsbDevice *usb = fpi_device_get_usb_device (device);
++
++          fp_warn ("initialisation failed, retrying once: %s", error->message);
++          g_error_free (error);
++
++          g_usb_device_release_interface (usb, GOODIX_GM168_INTERFACE, 0, NULL);
++          g_usb_device_reset (usb, NULL);
++          if (!g_usb_device_claim_interface (usb, GOODIX_GM168_INTERFACE, 0,
++                                             &error))
++            {
++              op_fail (self, g_steal_pointer (&error));
++              return;
++            }
++
++          start_init_ssm (self);
++          return;
++        }
++
++      fp_warn ("initialisation failed: %s", error->message);
++      op_fail (self, error);
++      return;
++    }
++
++  fp_dbg ("sensor initialised, calibrated and armed");
++  self->session_ready = TRUE;
++  self->needs_recover = FALSE;
++  start_press (self);
++}
++
++static void
++start_init_ssm (FpiDeviceGoodixGm168Sigfm *self)
++{
++  FpDevice *device = FP_DEVICE (self);
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
++  g_autoptr(GError) error = NULL;
++  FpiSsm *ssm;
++
++  self->init_attempts++;
++  self->session_ready = FALSE;
++  self->tls_retry = 0;
++  self->ack_retry = 0;
++  self->bg_retries = 0;
++  self->img_len = 0;
++  g_byte_array_set_size (self->stitch_buf, 0);
++  clear_bg_frames (self);
++  g_clear_pointer (&self->background, g_free);
++
++  /*
++   * Reset the device so it drops any TLS session left behind by a previous
++   * process or operating system; the firmware never renegotiates a live one
++   * (see the goodixgm168 README). This mirrors that driver's dev_activate:
++   * the reset happens here, before init, not in dev_open, because resetting a
++   * freshly enumerated handle races USB re-enumeration. Only the first press
++   * of the first operation reaches this; a live session is reused after.
++   */
++  g_usb_device_release_interface (usb, GOODIX_GM168_INTERFACE, 0, NULL);
++  g_usb_device_reset (usb, NULL);
++  if (!g_usb_device_claim_interface (usb, GOODIX_GM168_INTERFACE, 0, &error))
++    {
++      op_fail (self, g_steal_pointer (&error));
++      return;
++    }
++
++  goodix_gm168_tls_deinit (&self->tls);
++  if (!load_psk (self))
++    {
++      g_autofree char *dir = psk_dir ();
++
++      op_fail (self,
++               fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                         "no usable pre-shared key in %s. Provision it once "
++                                         "through the goodixgm168 driver or the hwtest tools "
++                                         "(see drivers/goodixgm168/README.md), then retry.",
++                                         dir));
++      return;
++    }
++
++  if (!goodix_gm168_tls_init (&self->tls, &error))
++    {
++      op_fail (self, g_steal_pointer (&error));
++      return;
++    }
++
++  ssm_deadline_set (self, GM168_INIT_DEADLINE_MS);
++  ssm = fpi_ssm_new (device, init_run_state, INIT_NUM_STATES);
++  fpi_ssm_start (ssm, init_completed);
++}
++
++/* ------------------------------------------------------------------------
++ * Press state machine: wait for a touch, capture the frames, re-arm, wait
++ * for the lift. Ports of the capture driver's poll/CAPTURE/REARM/RECOVER
++ * machinery, arranged around one physical press.
++ * ---------------------------------------------------------------------- */
++
++/* Scan a raw bulk buffer for a finger-present FDT echo at any packet offset,
++ * as hwtest/consistent-capture.c does; the event is not always the first
++ * packet in the read. */
++static gboolean
++buffer_has_touch (const guint8 *buf,
++                  gsize         len)
++{
++  if (goodix_gm168_is_touch_event (buf, len))
++    return TRUE;
++
++  for (gsize off = 0; off + GOODIX_GM168_TOUCH_PKT_LEN <= len; off++)
++    {
++      if (buf[off] == GOODIX_GM168_PKT_CMD &&
++          buf[off + GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP &&
++          buf[off + GOODIX_GM168_TOUCH_STATUS_OFF] == GOODIX_GM168_STATUS_TOUCH)
++        return TRUE;
++    }
++
++  return FALSE;
++}
++
++static void
++press_poll_cb (FpiUsbTransfer *transfer,
++               FpDevice       *device,
++               gpointer        user_data,
++               GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "finger wait"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          fpi_ssm_jump_to_state (transfer->ssm, PRESS_POLL);
++          return;
++        }
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (buffer_has_touch (transfer->buffer, transfer->actual_length))
++    {
++      fp_dbg ("finger detected");
++      fpi_device_report_finger_status_changes (device,
++                                               FP_FINGER_STATUS_PRESENT,
++                                               FP_FINGER_STATUS_NEEDED);
++      fpi_ssm_jump_to_state (transfer->ssm, PRESS_TRIG);
++      return;
++    }
++
++  /* Anything else, including handshake leftovers, is not a touch. */
++  fpi_ssm_jump_to_state (transfer->ssm, PRESS_POLL);
++}
++
++static void
++press_capture_rx_cb (FpiUsbTransfer *transfer,
++                     FpDevice       *device,
++                     gpointer        user_data,
++                     GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "capture read"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++
++          /* The sensor sometimes drops the scan trigger; re-issue it once.
++           * Further timeouts fall through to the deadline. */
++          if (++self->capture_rx_timeouts == GM168_CAP_RX_RETRIG_AFTER)
++            {
++              fp_dbg ("re-issuing the scan trigger after %d timeouts",
++                      self->capture_rx_timeouts);
++              fpi_ssm_jump_to_state (transfer->ssm, PRESS_TRIG);
++            }
++          else
++            {
++              fpi_ssm_jump_to_state (transfer->ssm, PRESS_RX);
++            }
++
++          return;
++        }
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  self->capture_rx_timeouts = 0;
++  g_byte_array_append (self->stitch_buf, transfer->buffer,
++                       transfer->actual_length);
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++frame_delay_cb (FpDevice *device,
++                gpointer  user_data)
++{
++  fpi_ssm_jump_to_state (user_data, PRESS_TRIG);
++}
++
++static void
++wait_lift_cb (FpiUsbTransfer *transfer,
++              FpDevice       *device,
++              gpointer        user_data,
++              GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  FpiUsbTransfer *next;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "lift detection"))
++        return;
++
++      if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, error);
++          return;
++        }
++
++      g_error_free (error);
++
++      if (!self->lift_consumed_touch)
++        {
++          fp_dbg ("finger lifted");
++          fpi_ssm_next_state (transfer->ssm);
++          return;
++        }
++
++      self->lift_consumed_touch = FALSE;
++
++      if (self->lift_rearm_count < GM168_WAIT_LIFT_MAX_REARMS)
++        {
++          self->lift_rearm_count++;
++          fpi_ssm_jump_to_state (transfer->ssm, PRESS_REARM_32);
++        }
++      else
++        {
++          /* Detection is currently disarmed and we have stopped waiting;
++           * arm it one last time and finish immediately afterwards. */
++          self->lift_rearm_only = TRUE;
++          fpi_ssm_jump_to_state (transfer->ssm, PRESS_REARM_32);
++        }
++
++      return;
++    }
++
++  /* This callback re-arms itself without advancing the state machine, so
++   * repeat the deadline check here. */
++  if (ssm_deadline_expired (self, transfer->ssm, "lift detection"))
++    return;
++
++  if (goodix_gm168_is_touch_event (transfer->buffer, transfer->actual_length))
++    {
++      /* Detection fired and this read consumed it. */
++      self->lift_consumed_touch = TRUE;
++    }
++  else if (transfer->actual_length >= GOODIX_GM168_TOUCH_PKT_LEN &&
++           transfer->buffer[0] == GOODIX_GM168_PKT_CMD &&
++           transfer->buffer[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP)
++    {
++      /* A finger-detect packet with a non-touch status is an explicit lift. */
++      fp_dbg ("finger lifted, status 0x%02x",
++              transfer->buffer[GOODIX_GM168_TOUCH_STATUS_OFF]);
++      fpi_ssm_next_state (transfer->ssm);
++      return;
++    }
++
++  next = new_bulk_in_transfer (device, transfer->ssm);
++  fpi_usb_transfer_submit (next, GM168_WAIT_LIFT_POLL_MS,
++                           fpi_device_get_cancellable (device), wait_lift_cb,
++                           NULL);
++}
++
++static void
++press_run_state (FpiSsm   *ssm,
++                 FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) error = NULL;
++
++  if (ssm_deadline_expired (self, ssm, "press"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    /* --- resynchronisation (the capture driver's RECOVER sequence) --- */
++    case PRESS_RECOVER_SESSION:
++      if (!self->needs_recover)
++        {
++          fpi_ssm_jump_to_state (ssm, PRESS_POLL);
++          break;
++        }
++
++      fp_dbg ("resynchronising the sensor after a failed operation");
++      ssm_deadline_set (self, GM168_RECOVER_DEADLINE_MS);
++      {
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case PRESS_RECOVER_SESSION_ACK:
++    case PRESS_RECOVER_ARM_ACK:
++    case PRESS_RECOVER_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case PRESS_RECOVER_ARM:
++    case PRESS_RECOVER_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case PRESS_RECOVER_FDT:
++    case PRESS_RECOVER_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case PRESS_RECOVER_FDT_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_LONG_TIMEOUT_MS);
++      break;
++
++    case PRESS_RECOVER_34_1:
++    case PRESS_RECOVER_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case PRESS_RECOVER_34_1_ACK:
++    case PRESS_RECOVER_34_2_ACK:
++    case PRESS_RECOVER_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case PRESS_RECOVER_DELAY:
++      fpi_device_add_timeout (device, GM168_REARM_DELAY_MS, ssm_advance_cb, ssm,
++                              NULL);
++      break;
++
++    /* --- wait for a touch --- */
++    case PRESS_POLL:
++      {
++        FpiUsbTransfer *transfer;
++
++        self->needs_recover = FALSE;
++        self->ssm_deadline_us = 0;
++        fpi_device_report_finger_status_changes (device,
++                                                 FP_FINGER_STATUS_NEEDED,
++                                                 FP_FINGER_STATUS_NONE);
++        transfer = new_bulk_in_transfer (device, ssm);
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_SHORT_TIMEOUT_MS,
++                                 fpi_device_get_cancellable (device),
++                                 press_poll_cb, NULL);
++      }
++      break;
++
++    /* --- capture one frame --- */
++    case PRESS_TRIG:
++      ssm_deadline_set (self, GM168_CAPTURE_DEADLINE_MS);
++      self->img_len = 0;
++      self->capture_rx_timeouts = 0;
++      g_byte_array_set_size (self->stitch_buf, 0);
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SCAN_TRIGGER,
++                goodix_gm168_capture_payload, goodix_gm168_capture_payload_len);
++      break;
++
++    case PRESS_RX:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_SHORT_TIMEOUT_MS,
++                                 fpi_device_get_cancellable (device),
++                                 press_capture_rx_cb, NULL);
++      }
++      break;
++
++    case PRESS_PROCESS:
++      if (!consume_image_packets (self, &error))
++        {
++          if (error != NULL)
++            {
++              fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
++              break;
++            }
++
++          /* Not a whole frame yet; read more. */
++          fpi_ssm_jump_to_state (ssm, PRESS_RX);
++          break;
++        }
++
++      {
++        guint16 raw[GOODIX_GM168_IMG_PIXELS];
++        gboolean finger_lifted = FALSE;
++
++        if (goodix_gm168_decode_frame (self->img_buf, self->img_len, raw))
++          {
++            /*
++             * A finger lowers the frame mean far below the dark reference
++             * (~1400-1520 vs ~2365). A frame at the dark level is the bare
++             * sensor: the finger lifted before the capture window ended
++             * (short taps end well inside the multi-frame window). Bare
++             * frames must not enter the press — sensor noise generates
++             * hundreds of fake SIFT keypoints that can become the press's
++             * representative frame — and once the finger is gone the rest
++             * of the window is waste, so end the press early.
++             */
++            double rmean = frame_mean (raw);
++            double bmean = frame_mean (self->background);
++
++            if (rmean >= 0.90 * bmean)
++              {
++                fp_info ("press frame %d is bare sensor (mean %.1f vs dark %.1f), "
++                         "skipping%s", self->frames_done, rmean, bmean,
++                         self->finger_frames > 0 ? "; finger lifted, ending press" : "");
++                if (self->finger_frames > 0)
++                  finger_lifted = TRUE;
++              }
++            else
++              {
++                guint8 img8[GM168_PP_N];
++                static int dump_seq = 1;   /* 0 is the calibration background */
++
++                /* Route-B preprocessing, the exact SIGFM front-end validated in
++                 * research/32-34, then straight into the press. */
++                gm168_pp_route_b (raw, self->background, img8);
++                gm168_sigfm_press_add_frame (self->cur_press, img8,
++                                             GM168_PP_W, GM168_PP_H);
++                self->finger_frames++;
++
++                fp_info ("press frame %d (action %d):", self->frames_done,
++                         fpi_device_get_current_action (device));
++                dbg_stats16 ("raw", raw, GOODIX_GM168_IMG_PIXELS);
++                dbg_stats8 ("route-b", img8, GM168_PP_N);
++                fp_info ("press keypoints so far (best frame): %d",
++                         gm168_sigfm_press_keypoints (self->cur_press));
++                dbg_dump_frame (dump_seq, "raw", raw,
++                                GOODIX_GM168_IMG_PIXELS * sizeof (guint16));
++                dbg_dump_frame (dump_seq, "pp", img8, GM168_PP_N);
++                dump_seq++;
++
++                /*
++                 * Verify scores incrementally: each frame is matched as it
++                 * arrives (the press score is the max, so the result is
++                 * identical to scoring at the end), and a frame that already
++                 * clears the threshold reports MATCH immediately — fprintd
++                 * signals the result on the report, so the user is unlocked
++                 * seconds before the re-arm housekeeping finishes.
++                 */
++                if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY &&
++                    self->gallery != NULL)
++                  {
++                    int fs = gm168_sigfm_verify_last_frame (self->gallery,
++                                                            self->cur_press,
++                                                            op_tverify ());
++
++                    if (fs > self->press_score)
++                      self->press_score = fs;
++
++                    if (!self->verify_reported &&
++                        self->press_score >= op_tverify ())
++                      {
++                        fp_info ("verify early match on frame %d: score %d >= %d, "
++                                 "reporting FPI_MATCH_SUCCESS now",
++                                 self->frames_done, self->press_score,
++                                 op_tverify ());
++                        self->verify_reported = TRUE;
++                        fpi_device_verify_report (device, FPI_MATCH_SUCCESS,
++                                                  NULL, NULL);
++                        self->img_len = 0;
++                        self->frames_done++;
++                        fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++                        break;
++                      }
++                  }
++              }
++          }
++        else
++          {
++            fp_warn ("could not decode captured frame");
++          }
++
++        if (finger_lifted)
++          {
++            self->img_len = 0;
++            fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++            break;
++          }
++
++        self->img_len = 0;
++        self->frames_done++;
++
++        {
++          FpiDeviceAction action = fpi_device_get_current_action (device);
++          int frames_wanted = (action == FPI_DEVICE_ACTION_VERIFY ||
++                               action == FPI_DEVICE_ACTION_IDENTIFY)
++                              ? GM168_SIGFM_FRAMES_PER_PRESS_VERIFY
++                              : GM168_SIGFM_FRAMES_PER_PRESS;
++
++          if (self->frames_done < frames_wanted)
++            fpi_ssm_next_state (ssm);                   /* PRESS_FRAME_DELAY */
++          else
++            fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++        }
++      }
++      break;
++
++    case PRESS_FRAME_DELAY:
++      self->ssm_deadline_us = 0;
++      fpi_device_add_timeout (device, GM168_SIGFM_FRAME_DELAY_MS,
++                              frame_delay_cb, ssm, NULL);
++      break;
++
++    /* --- re-arm detection and wait for the lift --- */
++    case PRESS_REARM_34_1:
++      ssm_deadline_set (self, GM168_REARM_DEADLINE_MS);
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case PRESS_REARM_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case PRESS_REARM_34_1_ACK:
++    case PRESS_REARM_34_2_ACK:
++    case PRESS_REARM_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case PRESS_REARM_DELAY:
++      fpi_device_add_timeout (device, GM168_REARM_DELAY_MS, ssm_advance_cb, ssm,
++                              NULL);
++      break;
++
++    case PRESS_REARM_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case PRESS_REARM_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case PRESS_REARM_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case PRESS_WAIT_LIFT:
++      if (self->lift_rearm_only)
++        {
++          /* Detection has just been re-armed and there is nothing left to
++           * wait for. */
++          fpi_ssm_next_state (ssm);
++        }
++      else
++        {
++          FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++          fpi_usb_transfer_submit (transfer, GM168_WAIT_LIFT_POLL_MS,
++                                   fpi_device_get_cancellable (device),
++                                   wait_lift_cb, NULL);
++        }
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++/* ------------------------------------------------------------------------
++ * Operation plumbing: enroll / verify / identify continuations
++ * ---------------------------------------------------------------------- */
++
++static void
++free_enroll_presses (FpiDeviceGoodixGm168Sigfm *self)
++{
++  for (int i = 0; i < self->nr_presses; i++)
++    g_clear_pointer (&self->presses[i], gm168_sigfm_press_free);
++  self->nr_presses = 0;
++}
++
++/*
++ * Complete the current action with @error (transfer full). Any operation
++ * that dies mid-flight leaves the sensor in an unknown spot, so the next
++ * press starts with the resynchronisation sequence.
++ */
++static void
++op_fail (FpiDeviceGoodixGm168Sigfm *self,
++         GError                    *error)
++{
++  FpDevice *device = FP_DEVICE (self);
++
++  self->needs_recover = TRUE;
++  g_clear_pointer (&self->cur_press, gm168_sigfm_press_free);
++  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++  g_clear_pointer (&self->gallery_sha, g_free);
++  free_enroll_presses (self);
++
++  switch (fpi_device_get_current_action (device))
++    {
++    case FPI_DEVICE_ACTION_ENROLL:
++      fpi_device_enroll_complete (device, NULL, error);
++      break;
++
++    case FPI_DEVICE_ACTION_VERIFY:
++      if (self->verify_reported)
++        {
++          /* The verdict was already delivered; the failure was only the
++           * post-press housekeeping. Recovery runs on the next press. */
++          fp_warn ("post-report housekeeping failed (recovering next press): %s",
++                   error->message);
++          g_error_free (error);
++          fpi_device_verify_complete (device, NULL);
++        }
++      else
++        {
++          fpi_device_verify_complete (device, error);
++        }
++      break;
++
++    case FPI_DEVICE_ACTION_IDENTIFY:
++      fpi_device_identify_complete (device, error);
++      break;
++
++    case FPI_DEVICE_ACTION_NONE:
++    case FPI_DEVICE_ACTION_PROBE:
++    case FPI_DEVICE_ACTION_OPEN:
++    case FPI_DEVICE_ACTION_CLOSE:
++    case FPI_DEVICE_ACTION_CAPTURE:
++    case FPI_DEVICE_ACTION_LIST:
++    case FPI_DEVICE_ACTION_DELETE:
++    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
++    default:
++      g_warning ("unexpected action %d in op_fail",
++                 fpi_device_get_current_action (device));
++      g_error_free (error);
++      break;
++    }
++}
++
++static void
++enroll_press_done (FpiDeviceGoodixGm168Sigfm *self,
++                   SigfmPress                *press)
++{
++  FpDevice *device = FP_DEVICE (self);
++  g_autofree uint8_t *blob = NULL;
++  size_t blob_len = 0;
++  int cluster = 0;
++  FpPrint *print = NULL;
++
++  if (gm168_sigfm_press_keypoints (press) <= 0)
++    {
++      gm168_sigfm_press_free (press);
++
++      if (++self->empty_presses > GM168_SIGFM_MAX_EMPTY_PRESSES)
++        {
++          op_fail (self,
++                   fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                             "no fingerprint features detected in %d presses",
++                                             GM168_SIGFM_MAX_EMPTY_PRESSES));
++          return;
++        }
++
++      fpi_device_enroll_progress (device, self->nr_presses, NULL,
++                                  fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      start_press (self);
++      return;
++    }
++
++  self->empty_presses = 0;
++  self->presses[self->nr_presses++] = press;
++  fpi_device_enroll_progress (device, self->nr_presses, NULL, NULL);
++
++  if (self->nr_presses < GM168_SIGFM_NR_ENROLL)
++    {
++      start_press (self);
++      return;
++    }
++
++  /* All presses captured: run the research/34 quality gate. */
++  if (gm168_sigfm_enroll (self->presses, self->nr_presses,
++                          op_tgate (), GM168_SIGFM_MIN_ENROLL,
++                          &blob, &blob_len, &cluster) != 0)
++    {
++      fp_info ("enrollment refused: self-consistent cluster %d < %d",
++               cluster, GM168_SIGFM_MIN_ENROLL);
++      free_enroll_presses (self);
++      fpi_device_enroll_complete (device, NULL,
++                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                            "this finger is not consistent enough on this "
++                                                            "sensor (%d of %d presses agree, %d needed); "
++                                                            "enrol a different finger",
++                                                            cluster, GM168_SIGFM_NR_ENROLL,
++                                                            GM168_SIGFM_MIN_ENROLL));
++      return;
++    }
++
++  fp_info ("enrolled a %d-press self-consistent cluster (%zu-byte template)",
++           cluster, blob_len);
++  free_enroll_presses (self);
++
++  fpi_device_get_enroll_data (device, &print);
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  fpi_print_set_device_stored (print, FALSE);
++  g_object_set (print, "fpi-data",
++                g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, blob, blob_len, 1),
++                NULL);
++
++  fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++}
++
++static void
++verify_press_done (FpiDeviceGoodixGm168Sigfm *self,
++                   SigfmPress                *press)
++{
++  FpDevice *device = FP_DEVICE (self);
++  int score;
++
++  if (gm168_sigfm_press_keypoints (press) <= 0)
++    {
++      fp_info ("verify press: 0 keypoints, reporting FPI_MATCH_ERROR (retry)");
++      gm168_sigfm_press_free (press);
++      g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++      g_clear_pointer (&self->gallery_sha, g_free);
++      fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL,
++                                fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      fpi_device_verify_complete (device, NULL);
++      return;
++    }
++
++  fp_info ("verify press: %d frames with features, %d keypoints in the best "
++           "frame, %d gallery templates",
++           gm168_sigfm_press_frames (press),
++           gm168_sigfm_press_keypoints (press),
++           gm168_sigfm_gallery_size (self->gallery));
++
++  /* Every frame was scored as it arrived (PRESS_PROCESS); the press score is
++   * the running maximum, identical to scoring the whole press here. */
++  score = self->press_score;
++
++  /*
++   * Learn from confident matches (see the GM168_SIGFM_TADAPT block comment):
++   * far above the impostor ceiling yet not a near-duplicate of the gallery —
++   * a genuinely new placement worth remembering for future sittings.
++   */
++  if (score >= op_tadapt () && score < op_tredundant () &&
++      self->gallery_sha != NULL)
++    {
++      int tlen = 0;
++      uint8_t *tmpl = gm168_sigfm_press_serialize_rep (press, &tlen);
++
++      if (tmpl != NULL)
++        {
++          int n = adapt_append (self->gallery_sha, tmpl, (guint32) tlen);
++
++          if (n >= 0)
++            fp_info ("learned a new placement (score %d): adaptive gallery %d/%d",
++                     score, n, op_adapt_max ());
++          free (tmpl);
++        }
++    }
++
++  gm168_sigfm_press_free (press);
++  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++  g_clear_pointer (&self->gallery_sha, g_free);
++
++  if (self->verify_reported)
++    {
++      fp_info ("verify score %d against threshold %d: MATCH (already reported "
++               "on early exit)", score, op_tverify ());
++    }
++  else
++    {
++      fp_info ("verify score %d against threshold %d: %s (reporting %s)",
++               score, op_tverify (),
++               score >= op_tverify () ? "MATCH" : "NO MATCH",
++               score >= op_tverify ()
++               ? "FPI_MATCH_SUCCESS" : "FPI_MATCH_FAIL");
++
++      fpi_device_verify_report (device,
++                                score >= op_tverify ()
++                                ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
++                                NULL, NULL);
++    }
++  fpi_device_verify_complete (device, NULL);
++}
++
++static char *
++adapt_path (void)
++{
++  const char *p = g_getenv (GM168_ADAPT_ENV);
++
++  return g_strdup (p != NULL ? p : GM168_ADAPT_DEFAULT);
++}
++
++/*
++ * Load the learned templates for the enrollment whose template-blob sha256
++ * hex is @sha_hex into @gal. Returns the number loaded. A sidecar written
++ * for a different enrollment is stale biometric data and is deleted.
++ */
++static int
++adapt_load (SigfmGallery *gal, const char *sha_hex)
++{
++  g_autofree char *path = adapt_path ();
++  g_autofree gchar *buf = NULL;
++  gsize len = 0, off;
++  guint32 ver = 0, count = 0;
++  int loaded = 0;
++
++  if (!g_file_get_contents (path, &buf, &len, NULL))
++    return 0;
++
++  if (len < GM168_ADAPT_HDR_LEN || memcmp (buf, "SGAD", 4) != 0)
++    {
++      fp_warn ("adaptive gallery %s is malformed, deleting it", path);
++      g_unlink (path);
++      return 0;
++    }
++  memcpy (&ver, buf + 4, 4);
++  if (ver != 1 || memcmp (buf + 8, sha_hex, 64) != 0)
++    {
++      fp_dbg ("adaptive gallery belongs to a different enrollment, resetting");
++      g_unlink (path);
++      return 0;
++    }
++  memcpy (&count, buf + 72, 4);
++
++  off = GM168_ADAPT_HDR_LEN;
++  for (guint32 i = 0; i < count; i++)
++    {
++      guint32 tl = 0;
++
++      if (off + 4 > len)
++        break;
++      memcpy (&tl, buf + off, 4);
++      off += 4;
++      if (tl == 0 || off + tl > len)
++        break;
++      if (gm168_sigfm_gallery_append_template (gal, (const guint8 *) buf + off,
++                                               tl) == 0)
++        loaded++;
++      off += tl;
++    }
++
++  return loaded;
++}
++
++/* Append one serialized template, dropping the oldest when the cap is
++ * reached (a rolling window of recent placements); returns the new count,
++ * or -1. */
++static int
++adapt_append (const char *sha_hex, const guint8 *tmpl, guint32 tlen)
++{
++  g_autofree char *path = adapt_path ();
++  g_autofree gchar *old = NULL;
++  g_autoptr(GByteArray) out = g_byte_array_new ();
++  g_autoptr(GError) error = NULL;
++  gsize old_len = 0;
++  guint32 ver = 1, count = 0;
++
++  if (g_file_get_contents (path, &old, &old_len, NULL) &&
++      old_len >= GM168_ADAPT_HDR_LEN && memcmp (old, "SGAD", 4) == 0 &&
++      memcmp (old + 8, sha_hex, 64) == 0)
++    {
++      memcpy (&count, old + 72, 4);
++      g_byte_array_append (out, (const guint8 *) old, old_len);
++
++      /* At the cap: drop oldest records until one slot is free. */
++      while ((int) count >= op_adapt_max () && count > 0)
++        {
++          guint32 first_len = 0;
++
++          if (out->len < GM168_ADAPT_HDR_LEN + 4)
++            break;
++          memcpy (&first_len, out->data + GM168_ADAPT_HDR_LEN, 4);
++          if (GM168_ADAPT_HDR_LEN + 4 + first_len > out->len)
++            break;
++          g_byte_array_remove_range (out, GM168_ADAPT_HDR_LEN,
++                                     4 + first_len);
++          count--;
++          fp_dbg ("adaptive gallery full: dropped the oldest learned template");
++        }
++    }
++  else
++    {
++      g_byte_array_append (out, (const guint8 *) "SGAD", 4);
++      g_byte_array_append (out, (const guint8 *) &ver, 4);
++      g_byte_array_append (out, (const guint8 *) sha_hex, 64);
++      g_byte_array_append (out, (const guint8 *) &count, 4);
++    }
++
++  g_byte_array_append (out, (const guint8 *) &tlen, 4);
++  g_byte_array_append (out, tmpl, tlen);
++  count++;
++  memcpy (out->data + 72, &count, 4);
++
++  if (!g_file_set_contents (path, (const char *) out->data, out->len, &error))
++    {
++      fp_warn ("could not save the adaptive gallery to %s: %s", path,
++               error->message);
++      return -1;
++    }
++  g_chmod (path, 0600);
++
++  return (int) count;
++}
++
++/* Load a stored print's SIGFM gallery (plus any learned templates), or NULL
++ * if the blob is missing or malformed (the engine validates magic, version
++ * and bounds). On success and when @out_sha is non-NULL, it receives the
++ * blob's sha256 hex (caller frees); @out_adapt receives the learned count. */
++static SigfmGallery *
++gallery_from_print (FpPrint *print, char **out_sha, int *out_adapt)
++{
++  g_autoptr(GVariant) data = NULL;
++  const guint8 *bytes;
++  gsize len = 0;
++
++  if (out_sha != NULL)
++    *out_sha = NULL;
++  if (out_adapt != NULL)
++    *out_adapt = 0;
++
++  if (fpi_print_get_type (print) != FPI_PRINT_RAW)
++    return NULL;
++
++  g_object_get (print, "fpi-data", &data, NULL);
++  if (data == NULL)
++    return NULL;
++
++  bytes = g_variant_get_fixed_array (data, &len, 1);
++  if (bytes == NULL)
++    return NULL;
++
++  {
++    g_autofree char *sha = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
++                                                        bytes, len);
++    SigfmGallery *gal = gm168_sigfm_gallery_load (bytes, len);
++    int nadapt = 0;
++
++    if (gal != NULL)
++      nadapt = adapt_load (gal, sha);
++
++    fp_info ("template blob: %" G_GSIZE_FORMAT " bytes, sha256 %.16s, "
++             "gallery_load %s (%d templates, %d learned)", len, sha,
++             gal != NULL ? "ok" : "FAILED",
++             gm168_sigfm_gallery_size (gal) - nadapt, nadapt);
++
++    if (gal != NULL && out_adapt != NULL)
++      *out_adapt = nadapt;
++    if (gal != NULL && out_sha != NULL)
++      *out_sha = g_steal_pointer (&sha);
++    return gal;
++  }
++}
++
++static void
++identify_press_done (FpiDeviceGoodixGm168Sigfm *self,
++                     SigfmPress                *press)
++{
++  FpDevice *device = FP_DEVICE (self);
++  GPtrArray *prints = NULL;
++  FpPrint *matched = NULL;
++  int best_score = -1;
++
++  if (gm168_sigfm_press_keypoints (press) <= 0)
++    {
++      gm168_sigfm_press_free (press);
++      fpi_device_identify_report (device, NULL, NULL,
++                                  fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      fpi_device_identify_complete (device, NULL);
++      return;
++    }
++
++  fpi_device_get_identify_data (device, &prints);
++
++  for (guint i = 0; i < prints->len; i++)
++    {
++      FpPrint *cand = g_ptr_array_index (prints, i);
++      SigfmGallery *gal = gallery_from_print (cand, NULL, NULL);
++      int score;
++
++      if (gal == NULL)
++        {
++          fp_warn ("skipping a stored print that is not a SIGFM gallery");
++          continue;
++        }
++
++      score = gm168_sigfm_verify (gal, press);
++      gm168_sigfm_gallery_free (gal);
++
++      if (score > best_score)
++        {
++          best_score = score;
++          if (score >= op_tverify ())
++            matched = cand;
++        }
++    }
++
++  gm168_sigfm_press_free (press);
++
++  fp_info ("identify best score %d against threshold %d: %s",
++           best_score, op_tverify (), matched ? "MATCH" : "NO MATCH");
++
++  fpi_device_identify_report (device, matched, NULL, NULL);
++  fpi_device_identify_complete (device, NULL);
++}
++
++static void
++press_completed (FpiSsm   *ssm,
++                 FpDevice *device,
++                 GError   *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  SigfmPress *press;
++
++  self->ssm_deadline_us = 0;
++  fpi_device_report_finger_status_changes (device,
++                                           FP_FINGER_STATUS_NONE,
++                                           FP_FINGER_STATUS_NEEDED |
++                                           FP_FINGER_STATUS_PRESENT);
++
++  if (error != NULL)
++    {
++      op_fail (self, error);
++      return;
++    }
++
++  press = g_steal_pointer (&self->cur_press);
++
++  switch (fpi_device_get_current_action (device))
++    {
++    case FPI_DEVICE_ACTION_ENROLL:
++      enroll_press_done (self, press);
++      break;
++
++    case FPI_DEVICE_ACTION_VERIFY:
++      verify_press_done (self, press);
++      break;
++
++    case FPI_DEVICE_ACTION_IDENTIFY:
++      identify_press_done (self, press);
++      break;
++
++    case FPI_DEVICE_ACTION_NONE:
++    case FPI_DEVICE_ACTION_PROBE:
++    case FPI_DEVICE_ACTION_OPEN:
++    case FPI_DEVICE_ACTION_CLOSE:
++    case FPI_DEVICE_ACTION_CAPTURE:
++    case FPI_DEVICE_ACTION_LIST:
++    case FPI_DEVICE_ACTION_DELETE:
++    case FPI_DEVICE_ACTION_CLEAR_STORAGE:
++    default:
++      g_warning ("press completed outside an operation");
++      gm168_sigfm_press_free (press);
++      break;
++    }
++}
++
++/* Start capturing one press, running initialisation first if there is no
++ * live session yet. */
++static void
++start_press (FpiDeviceGoodixGm168Sigfm *self)
++{
++  FpDevice *device = FP_DEVICE (self);
++  FpiSsm *ssm;
++
++  if (self->device_removed)
++    {
++      op_fail (self, fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
++      return;
++    }
++
++  if (!self->session_ready)
++    {
++      start_init_ssm (self);
++      return;
++    }
++
++  g_clear_pointer (&self->cur_press, gm168_sigfm_press_free);
++  self->cur_press = gm168_sigfm_press_new ();
++  self->frames_done = 0;
++  self->finger_frames = 0;
++  self->press_score = 0;
++  self->verify_reported = FALSE;
++  self->ack_retry = 0;
++  self->capture_rx_timeouts = 0;
++  self->lift_consumed_touch = FALSE;
++  self->lift_rearm_count = 0;
++  self->lift_rearm_only = FALSE;
++  self->img_len = 0;
++  g_byte_array_set_size (self->stitch_buf, 0);
++  self->ssm_deadline_us = 0;
++
++  ssm = fpi_ssm_new (device, press_run_state, PRESS_NUM_STATES);
++  fpi_ssm_start (ssm, press_completed);
++}
++
++/* ------------------------------------------------------------------------
++ * FpDevice entry points
++ * ---------------------------------------------------------------------- */
++
++static void
++dev_open (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) error = NULL;
++  GUsbDevice *usb = fpi_device_get_usb_device (device);
++
++  self->device_removed = FALSE;
++  self->session_ready = FALSE;
++  self->needs_recover = FALSE;
++  self->init_attempts = 0;
++
++  if (self->stitch_buf == NULL)
++    self->stitch_buf = g_byte_array_new ();
++  if (self->tls_dec_buf == NULL)
++    self->tls_dec_buf = g_malloc (GOODIX_GM168_EP_IN_SIZE);
++
++  /* Only claim here; the USB reset that drops a stale session happens in
++   * start_init_ssm (like the capture driver's activate), because resetting a
++   * just-enumerated handle races re-enumeration. A leftover claim from this
++   * process's previous open is not a failure. */
++  g_usb_device_claim_interface (usb, GOODIX_GM168_INTERFACE, 0, &error);
++  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_BUSY))
++    g_clear_error (&error);
++
++  /* Initialisation (TLS, calibration, arming) runs lazily before the first
++   * press so that open stays fast for probe/list/delete. */
++  fpi_device_open_complete (device, g_steal_pointer (&error));
++}
++
++static void
++dev_close (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  g_autoptr(GError) error = NULL;
++
++  goodix_gm168_tls_deinit (&self->tls);
++  self->session_ready = FALSE;
++  g_clear_pointer (&self->background, g_free);
++  clear_bg_frames (self);
++
++  g_usb_device_release_interface (fpi_device_get_usb_device (device),
++                                  GOODIX_GM168_INTERFACE, 0, &error);
++
++  if (self->device_removed)
++    g_clear_error (&error);
++
++  fpi_device_close_complete (device, g_steal_pointer (&error));
++}
++
++static void
++dev_enroll (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  free_enroll_presses (self);
++  self->empty_presses = 0;
++  self->init_attempts = 0;
++
++  start_press (self);
++}
++
++static void
++dev_verify (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  FpPrint *print = NULL;
++
++  fpi_device_get_verify_data (device, &print);
++
++  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++  g_clear_pointer (&self->gallery_sha, g_free);
++  self->gallery = gallery_from_print (print, &self->gallery_sha,
++                                      &self->adapt_count);
++  if (self->gallery == NULL)
++    {
++      fpi_device_verify_complete (device,
++                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
++                                                            "stored template is not a SIGFM gallery"));
++      return;
++    }
++
++  self->init_attempts = 0;
++  start_press (self);
++}
++
++static void
++dev_identify (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  self->init_attempts = 0;
++  start_press (self);
++}
++
++static void
++dev_cancel (FpDevice *device)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  /* In-flight transfers use the action's cancellable and abort on their own;
++   * the press machine then fails with G_IO_ERROR_CANCELLED and the action
++   * completes through op_fail. The sensor is resynchronised on the next
++   * press. */
++  fp_dbg ("cancelling the current operation");
++  self->needs_recover = TRUE;
++}
++
++static gint
++dev_discover (GUsbDevice *usb_device)
++{
++  /*
++   * Outrank the goodixgm168 capture driver (score 50) when both are built:
++   * that driver's NBIS matcher cannot verify on this sensor, this one's can.
++   * Set FP_DRIVERS_ALLOWLIST=goodixgm168 to use the capture driver anyway,
++   * for example for the one-off sealed-key provisioning bootstrap.
++   */
++  return 60;
++}
++
++static void
++fpi_device_goodixgm168sigfm_init (FpiDeviceGoodixGm168Sigfm *self)
++{
++}
++
++static void
++fpi_device_goodixgm168sigfm_finalize (GObject *object)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (object);
++
++  goodix_gm168_tls_deinit (&self->tls);
++
++  g_clear_pointer (&self->stitch_buf, g_byte_array_unref);
++  g_clear_pointer (&self->img_buf, g_free);
++  g_clear_pointer (&self->tls_dec_buf, g_free);
++  g_clear_pointer (&self->background, g_free);
++  clear_bg_frames (self);
++  g_clear_pointer (&self->cur_press, gm168_sigfm_press_free);
++  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++  g_clear_pointer (&self->gallery_sha, g_free);
++  free_enroll_presses (self);
++
++  G_OBJECT_CLASS (fpi_device_goodixgm168sigfm_parent_class)->finalize (object);
++}
++
++static const FpIdEntry id_table[] = {
++  { .vid = 0x27c6, .pid = 0x589a, },
++  { .vid = 0, .pid = 0, },
++};
++
++static void
++fpi_device_goodixgm168sigfm_class_init (FpiDeviceGoodixGm168SigfmClass *klass)
++{
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++
++  G_OBJECT_CLASS (klass)->finalize = fpi_device_goodixgm168sigfm_finalize;
++
++  dev_class->id = FP_COMPONENT;
++  dev_class->full_name = "Goodix GM168SEC Fingerprint Sensor (SIGFM)";
++  dev_class->type = FP_DEVICE_TYPE_USB;
++  dev_class->id_table = id_table;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++
++  /* One press per enrollment stage; the research/34 gate then keeps the
++   * largest self-consistent cluster of them. */
++  dev_class->nr_enroll_stages = GM168_SIGFM_NR_ENROLL;
++
++  /* Capacitive, draws very little power; the default thermal budget would
++   * lock the user out after a long enrolment (see goodixgm168). */
++  dev_class->temp_hot_seconds = -1;
++
++  dev_class->usb_discover = dev_discover;
++  dev_class->open = dev_open;
++  dev_class->close = dev_close;
++  dev_class->enroll = dev_enroll;
++  dev_class->verify = dev_verify;
++  dev_class->identify = dev_identify;
++  dev_class->cancel = dev_cancel;
++
++  fpi_device_class_auto_initialize_features (dev_class);
++}
+diff --git a/libfprint/drivers/goodixgm168sigfm/img-info.hpp b/libfprint/drivers/goodixgm168sigfm/img-info.hpp
+new file mode 100644
+index 0000000..bf270ec
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/img-info.hpp
+@@ -0,0 +1,10 @@
++
++#pragma once
++
++#include <opencv2/core.hpp>
++#include <vector>
++
++struct SigfmImgInfo {
++    std::vector<cv::KeyPoint> keypoints;
++    cv::Mat descriptors;
++};
+\ No newline at end of file
+diff --git a/libfprint/drivers/goodixgm168sigfm/meson.build b/libfprint/drivers/goodixgm168sigfm/meson.build
+new file mode 100644
+index 0000000..f22d9ec
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/meson.build
+@@ -0,0 +1,25 @@
++# Reference build fragment for the goodixgm168sigfm driver.
++#
++# libfprint compiles all driver sources into one library, so this driver is wired
++# by adding its sources to the central `drivers` dict in libfprint/meson.build and
++# an entry (with an 'opencv' helper) to `drivers_info` in the top-level meson.build.
++# See README.md "Integrating into the build" for the exact edits. This file lists
++# the sources and the OpenCV dependency for reference / an out-of-tree build.
++
++goodixgm168sigfm_sources = files(
++  'goodix_gm168_sigfm.c',   # FpDevice driver
++  'goodix_gm168_pp.c',      # route-B preprocessing (raw16 -> 8-bit)
++  'sigfm_engine.cpp',       # per-finger best-effort engine (C API over SIGFM)
++  'sigfm.cpp',              # vendored SIGFM matcher (goodix-fp-linux-dev/sigfm, LGPL)
++  # reused from the existing capture driver (unmodified):
++  '../goodixgm168/goodix_gm168_proto.c',
++  '../goodixgm168/goodix_gm168_tls.c',
++)
++
++# OpenCV 5 on this system (pkg-config name 'opencv5'); SIFT/BFMatcher live in
++# opencv_features. Only these modules are needed (the full opencv5.pc pulls viz/hdf).
++goodixgm168sigfm_deps = [
++  dependency('opencv5', modules: ['opencv_core', 'opencv_imgproc',
++                                  'opencv_features', 'opencv_flann'],
++             required: false),
++]
+diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm.cpp b/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
+new file mode 100644
+index 0000000..5ad0965
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
+@@ -0,0 +1,221 @@
++// SIGFM algorithm for libfprint
++
++// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
++// Copyright (c) 2022 Natasha England-Elbro <ashenglandelbro@protonmail.com>
++// Copyright (c) 2022 Timur Mangliev <tigrmango@gmail.com>
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++//
++
++#include "sigfm.hpp"
++#include "binary.hpp"
++#include "img-info.hpp"
++
++#include "opencv2/core/persistence.hpp"
++#include "opencv2/core/types.hpp"
++#include "opencv2/features2d.hpp"
++#include "opencv2/imgcodecs.hpp"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <string>
++
++#include <opencv2/opencv.hpp>
++#include <vector>
++
++namespace bin {
++
++template<>
++struct serializer<SigfmImgInfo> : public std::true_type {
++    static void serialize(const SigfmImgInfo& info, stream& out)
++    {
++        out << info.keypoints << info.descriptors;
++    }
++};
++
++template<>
++struct deserializer<SigfmImgInfo> : public std::true_type {
++    static SigfmImgInfo deserialize(stream& in)
++    {
++        SigfmImgInfo info;
++        in >> info.keypoints >> info.descriptors;
++        return info;
++    }
++};
++} // namespace bin
++
++namespace {
++// NOTE: made env-overridable for the research/33 tuning sweep (default = upstream
++// SIGFM values). Set SIGFM_DIST / SIGFM_LEN / SIGFM_ANG / SIGFM_MINMATCH to tune.
++static double envd(const char*k,double def){ const char*v=getenv(k); return v?atof(v):def; }
++static int    envi(const char*k,int def){ const char*v=getenv(k); return v?atoi(v):def; }
++const auto distance_match = envd("SIGFM_DIST", 0.75);
++const auto length_match = envd("SIGFM_LEN", 0.05);
++const auto angle_match = envd("SIGFM_ANG", 0.05);
++const auto min_match = envi("SIGFM_MINMATCH", 5);
++struct match {
++    cv::Point2i p1;
++    cv::Point2i p2;
++    match(cv::Point2i ip1, cv::Point2i ip2) : p1{ip1}, p2{ip2} {}
++    match() : p1{cv::Point2i(0, 0)}, p2{cv::Point2i(0, 0)} {}
++    bool operator==(const match& right) const
++    {
++        return std::tie(this->p1, this->p2) == std::tie(right.p1, right.p2);
++    }
++    bool operator<(const match& right) const
++    {
++        return (this->p1.y < right.p1.y) ||
++               ((this->p1.y < right.p1.y) && this->p1.x < right.p1.x);
++    }
++};
++struct angle {
++    double cos;
++    double sin;
++    match corr_matches[2];
++    angle(double cos_, double sin_, match m1, match m2)
++        : cos{cos_}, sin{sin_}, corr_matches{m1, m2}
++    {
++    }
++};
++} // namespace
++
++SigfmImgInfo* sigfm_copy_info(SigfmImgInfo* info) { return new SigfmImgInfo{*info}; }
++
++int sigfm_keypoints_count(SigfmImgInfo* info) { return info->keypoints.size(); }
++unsigned char* sigfm_serialize_binary(SigfmImgInfo* info, int* outlen)
++{
++    bin::stream s;
++    s << *info;
++    *outlen = s.size();
++    return s.copy_buffer();
++}
++
++SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len)
++{
++    try {
++        bin::stream s{bytes, bytes + len};
++        auto info = std::make_unique<SigfmImgInfo>();
++        s >> *info;
++        return info.release();
++    }
++    catch (const std::exception&) {
++        return nullptr;
++    }
++}
++
++SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
++{
++    cv::Mat img;
++    img.create(height, width, CV_8UC1);
++    std::memcpy(img.data, pix, width * height);
++    const auto roi = cv::Mat::ones(cv::Size{img.size[1], img.size[0]}, CV_8UC1);
++    std::vector<cv::KeyPoint> pts;
++
++    cv::Mat descs;
++    cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
++
++    auto* info = new SigfmImgInfo{pts, descs};
++    return info;
++}
++
++int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
++{
++    try {
++        std::vector<std::vector<cv::DMatch>> points;
++        auto bfm = cv::BFMatcher::create();
++        bfm->knnMatch(frame->descriptors, enrolled->descriptors, points, 2);
++        std::set<match> matches_unique;
++        int nb_matched = 0;
++        for (const auto& pts : points) {
++            if (pts.size() < 2) {
++                continue;
++            }
++            const cv::DMatch& match_1 = pts.at(0);
++            if (match_1.distance < distance_match * pts.at(1).distance) {
++                matches_unique.emplace(
++                    match{frame->keypoints.at(match_1.queryIdx).pt,
++                          enrolled->keypoints.at(match_1.trainIdx).pt});
++                nb_matched++;
++            }
++        }
++        if (nb_matched < min_match) {
++            return 0;
++        }
++        std::vector<match> matches{matches_unique.begin(),
++                                   matches_unique.end()};
++
++        std::vector<angle> angles;
++        for (std::size_t j = 0; j < matches.size(); j++) {
++            match match_1 = matches[j];
++            for (std::size_t k = j + 1; k < matches.size(); k++) {
++                match match_2 = matches[k];
++
++                int vec_1[2] = {match_1.p1.x - match_2.p1.x,
++                                match_1.p1.y - match_2.p1.y};
++                int vec_2[2] = {match_1.p2.x - match_2.p2.x,
++                                match_1.p2.y - match_2.p2.y};
++
++                double length_1 = sqrt(pow(vec_1[0], 2) + pow(vec_1[1], 2));
++                double length_2 = sqrt(pow(vec_2[0], 2) + pow(vec_2[1], 2));
++
++                if (1 - std::min(length_1, length_2) /
++                            std::max(length_1, length_2) <=
++                    length_match) {
++
++                    double product = length_1 * length_2;
++                    angles.emplace_back(angle(
++                        M_PI / 2 +
++                            asin((vec_1[0] * vec_2[0] + vec_1[1] * vec_2[1]) /
++                                 product),
++                        acos((vec_1[0] * vec_2[1] - vec_1[1] * vec_2[0]) /
++                             product),
++                        match_1, match_2));
++                }
++            }
++        }
++
++        if (angles.size() < min_match) {
++            return 0;
++        }
++
++        int count = 0;
++        for (std::size_t j = 0; j < angles.size(); j++) {
++            angle angle_1 = angles[j];
++            for (std::size_t k = j + 1; k < angles.size(); k++) {
++                angle angle_2 = angles[k];
++
++                if (1 - std::min(angle_1.sin, angle_2.sin) /
++                                std::max(angle_1.sin, angle_2.sin) <=
++                        angle_match &&
++                    1 - std::min(angle_1.cos, angle_2.cos) /
++                                std::max(angle_1.cos, angle_2.cos) <=
++                        angle_match) {
++
++                    count += 1;
++                }
++            }
++        }
++        return count;
++    }
++    catch (...) {
++        return -1;
++    }
++}
++
++void sigfm_free_info(SigfmImgInfo* info) { delete info; }
+diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm.hpp b/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
+new file mode 100644
+index 0000000..671a2b6
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
+@@ -0,0 +1,98 @@
++// SIGFM algorithm for libfprint
++
++// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
++// Copyright (c) 2022 Natasha England-Elbro <ashenglandelbro@protonmail.com>
++// Copyright (c) 2022 Timur Mangliev <tigrmango@gmail.com>
++
++// This library is free software; you can redistribute it and/or
++// modify it under the terms of the GNU Lesser General Public
++// License as published by the Free Software Foundation; either
++// version 2.1 of the License, or (at your option) any later version.
++
++// This library is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++// Lesser General Public License for more details.
++
++// You should have received a copy of the GNU Lesser General Public
++// License along with this library; if not, write to the Free Software
++// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++//
++
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef unsigned char SigfmPix;
++/**
++ * @brief Contains information used by the sigfm algorithm for matching
++ * @details Get one from sigfm_extract() and make sure to clean it up with sigfm_free_info()
++ * @struct SigfmImgInfo
++ */
++typedef struct SigfmImgInfo SigfmImgInfo;
++
++/**
++ * @brief Extracts information from an image for later use sigfm_match_score
++ *
++ * @param pix Pixels of the image must be width * height in length
++ * @param width Width of the image
++ * @param height Height of the image
++ * @return SigfmImgInfo* Info that can be used with the API
++ */
++SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height);
++
++/**
++ * @brief Destroy an SigfmImgInfo
++ * @warning Call this instead of free() or you will get UB!
++ * @param info SigfmImgInfo to destroy
++ */
++void sigfm_free_info(SigfmImgInfo* info);
++
++/**
++ * @brief Score how closely a frame matches another
++ *
++ * @param frame Print to be checked
++ * @param enrolled Canonical print to verify against
++ * @return int Score of how closely they match, values <0 indicate error, 0 means always reject
++ */
++int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled);
++
++/**
++ * @brief Serialize an image info for storage
++ *
++ * @param info SigfmImgInfo to store
++ * @param outlen output: Length of the returned byte array
++ * @return unsigned* char byte array for storage, should be free'd by the callee
++ */
++unsigned char* sigfm_serialize_binary(SigfmImgInfo* info, int* outlen);
++/**
++ * @brief Deserialize an SigfmImgInfo from storage
++ *
++ * @param bytes Byte array to deserialize from
++ * @param len Length of the byte array
++ * @return SigfmImgInfo* Deserialized info, or NULL if deserialization failed
++ */
++SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len);
++
++/**
++ * @brief Keypoints for an image. Low keypoints generally means the image is
++ * low quality for matching
++ *
++ * @param info
++ * @return int
++ */
++
++int sigfm_keypoints_count(SigfmImgInfo* info);
++
++/**
++ * @brief Copy an SigfmImgInfo
++ *
++ * @param info Source of copy
++ * @return SigfmImgInfo* Newly allocated and copied version of info
++ */
++SigfmImgInfo* sigfm_copy_info(SigfmImgInfo* info);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
+new file mode 100644
+index 0000000..1ad0382
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
+@@ -0,0 +1,215 @@
++/*
++ * SIGFM authentication engine implementation (see sigfm_engine.h).
++ *
++ * This is the research/34 per-finger best-effort logic, packaged for the driver.
++ * It calls the unmodified SIGFM matcher (sigfm.hpp: sigfm_extract /
++ * sigfm_match_score / sigfm_serialize_binary / sigfm_deserialize_binary), which is
++ * built from the vendored goodix-fp-linux-dev/sigfm sources.
++ */
++#include "sigfm_engine.h"
++#include "sigfm.hpp"
++
++#include <vector>
++#include <algorithm>
++#include <cstring>
++#include <cstdlib>
++
++struct SigfmPress {
++    std::vector<SigfmImgInfo *> frames;   /* owned */
++    SigfmImgInfo *rep = nullptr;          /* frame with most keypoints */
++    int rep_kp = -1;
++};
++struct SigfmGallery {
++    std::vector<SigfmImgInfo *> tmpl;     /* owned */
++};
++
++SigfmPress *gm168_sigfm_press_new (void) { return new SigfmPress (); }
++
++void gm168_sigfm_press_add_frame (SigfmPress *p, const uint8_t *img8, int w, int h)
++{
++    if (!p || !img8) return;
++    SigfmImgInfo *info = sigfm_extract (img8, w, h);
++    if (!info) return;
++    int kp = sigfm_keypoints_count (info);
++    p->frames.push_back (info);
++    if (kp > p->rep_kp) { p->rep_kp = kp; p->rep = info; }   /* rep = richest frame */
++}
++
++int gm168_sigfm_press_keypoints (const SigfmPress *p)
++{
++    return (p && p->rep) ? p->rep_kp : 0;
++}
++
++int gm168_sigfm_press_frames (const SigfmPress *p)
++{
++    return p ? (int) p->frames.size () : 0;
++}
++
++void gm168_sigfm_press_free (SigfmPress *p)
++{
++    if (!p) return;
++    for (auto *f : p->frames) sigfm_free_info (f);
++    delete p;
++}
++
++/* best over probe frames × the gallery template list */
++static int score_press (const SigfmPress *probe, const std::vector<SigfmImgInfo *> &gal)
++{
++    int best = 0;
++    for (auto *pf : probe->frames)
++        for (auto *g : gal)
++            {
++                int s = sigfm_match_score (pf, g);
++                if (s > best) best = s;
++            }
++    return best;
++}
++
++/* symmetric best-of-frames pair score between two presses (matches verify) */
++static int press_pair (const SigfmPress *a, const SigfmPress *b)
++{
++    std::vector<SigfmImgInfo *> ra { a->rep }, rb { b->rep };
++    return std::max (score_press (a, rb), score_press (b, ra));
++}
++
++int gm168_sigfm_enroll (SigfmPress *const *presses, int n,
++                        int tgate, int min_enroll,
++                        uint8_t **out_blob, size_t *out_len, int *out_cluster)
++{
++    if (out_cluster) *out_cluster = 0;
++    if (!presses || n <= 0) return -1;
++
++    /* graph over presses; edge if press_pair >= tgate; take largest component */
++    std::vector<std::vector<int>> adj (n);
++    for (int i = 0; i < n; i++)
++        for (int j = i + 1; j < n; j++)
++            if (presses[i]->rep && presses[j]->rep && press_pair (presses[i], presses[j]) >= tgate)
++                { adj[i].push_back (j); adj[j].push_back (i); }
++
++    std::vector<int> comp (n, -1), best;
++    for (int i = 0; i < n; i++)
++        {
++            if (comp[i] >= 0) continue;
++            std::vector<int> stack { i }, cur; comp[i] = i;
++            while (!stack.empty ())
++                {
++                    int u = stack.back (); stack.pop_back (); cur.push_back (u);
++                    for (int v : adj[u]) if (comp[v] < 0) { comp[v] = i; stack.push_back (v); }
++                }
++            if (cur.size () > best.size ()) best = cur;
++        }
++    if (out_cluster) *out_cluster = (int) best.size ();
++    if ((int) best.size () < min_enroll) return -1;   /* finger not self-consistent */
++
++    /*
++     * The cluster decides only whether the finger is enrollable. The gallery
++     * keeps EVERY press with features, cluster member or not: each press is a
++     * genuine placement of an accepted finger, and every extra placement mode
++     * in the gallery raises the verify-time genuine rate on this 13 mm²
++     * sensor. Validated offline on the research/33 ten-finger set: pooled
++     * genuine 16/130 -> 29/130 at T=60 while the impostor panel stays
++     * 0/1170 accepted (max score 41 < T).
++     */
++    std::vector<std::pair<unsigned char *, int>> parts;
++    size_t total = 4 + 4 + 4;                          /* magic + version + count */
++    for (int i = 0; i < n; i++)
++        {
++            if (!presses[i]->rep) continue;
++            int len = 0;
++            unsigned char *b = sigfm_serialize_binary (presses[i]->rep, &len);
++            if (!b || len <= 0) { for (auto &pr : parts) free (pr.first); return -1; }
++            parts.push_back ({ b, len });
++            total += 4 + (size_t) len;
++        }
++    uint8_t *blob = (uint8_t *) malloc (total); size_t off = 0;
++    if (!blob) { for (auto &pr : parts) free (pr.first); return -1; }
++    memcpy (blob + off, "SGFM", 4); off += 4;
++    uint32_t ver = 1, cnt = (uint32_t) parts.size ();
++    memcpy (blob + off, &ver, 4); off += 4;
++    memcpy (blob + off, &cnt, 4); off += 4;
++    for (auto &pr : parts)
++        {
++            uint32_t L = (uint32_t) pr.second;
++            memcpy (blob + off, &L, 4); off += 4;
++            memcpy (blob + off, pr.first, pr.second); off += pr.second;
++            free (pr.first);
++        }
++    *out_blob = blob; *out_len = total;
++    return 0;
++}
++
++SigfmGallery *gm168_sigfm_gallery_load (const uint8_t *blob, size_t len)
++{
++    if (!blob || len < 12 || memcmp (blob, "SGFM", 4) != 0) return nullptr;
++    size_t off = 4;
++    uint32_t ver = 0, cnt = 0;
++    memcpy (&ver, blob + off, 4); off += 4;
++    memcpy (&cnt, blob + off, 4); off += 4;
++    if (ver != 1) return nullptr;
++    auto *g = new SigfmGallery ();
++    for (uint32_t i = 0; i < cnt; i++)
++        {
++            if (off + 4 > len) break;
++            uint32_t L = 0; memcpy (&L, blob + off, 4); off += 4;
++            if (off + L > len) break;
++            SigfmImgInfo *info = sigfm_deserialize_binary (blob + off, (int) L);
++            off += L;
++            if (info) g->tmpl.push_back (info);
++        }
++    if (g->tmpl.empty ()) { delete g; return nullptr; }
++    return g;
++}
++
++int gm168_sigfm_gallery_size (const SigfmGallery *g)
++{
++    return g ? (int) g->tmpl.size () : 0;
++}
++
++void gm168_sigfm_gallery_free (SigfmGallery *g)
++{
++    if (!g) return;
++    for (auto *t : g->tmpl) sigfm_free_info (t);
++    delete g;
++}
++
++int gm168_sigfm_verify (SigfmGallery *g, const SigfmPress *probe)
++{
++    if (!g || !probe) return -1;
++    return score_press (probe, g->tmpl);
++}
++
++int gm168_sigfm_verify_last_frame (SigfmGallery *g, const SigfmPress *probe,
++                                   int stop_at)
++{
++    if (!g || !probe || probe->frames.empty ()) return -1;
++    SigfmImgInfo *last = probe->frames.back ();
++    int best = 0;
++    for (auto *t : g->tmpl)
++        {
++            int s = sigfm_match_score (last, t);
++            if (s > best) best = s;
++            if (stop_at > 0 && best >= stop_at)
++                break;
++        }
++    return best;
++}
++
++uint8_t *gm168_sigfm_press_serialize_rep (const SigfmPress *p, int *out_len)
++{
++    if (out_len) *out_len = 0;
++    if (!p || !p->rep || !out_len) return nullptr;
++    return (uint8_t *) sigfm_serialize_binary (p->rep, out_len);
++}
++
++int gm168_sigfm_gallery_append_template (SigfmGallery *g,
++                                         const uint8_t *data, size_t len)
++{
++    if (!g || !data || len == 0) return -1;
++    SigfmImgInfo *info = sigfm_deserialize_binary (data, (int) len);
++    if (!info) return -1;
++    /* Learned templates go to the FRONT: they are the user's most recent
++     * placements and therefore the most likely early match, which lets the
++     * bounded scan above stop after a template or two on a typical unlock. */
++    g->tmpl.insert (g->tmpl.begin (), info);
++    return 0;
++}
+diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
+new file mode 100644
+index 0000000..ffb50c9
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
+@@ -0,0 +1,79 @@
++/*
++ * SIGFM authentication engine — C API for the goodixgm168sigfm libfprint driver.
++ *
++ * Wraps the open SIGFM SIFT matcher (goodix-fp-linux-dev/sigfm, LGPL) with the
++ * per-finger best-effort logic proven in research/34:
++ *   - quality-gated enrollment (largest self-consistent cluster of presses),
++ *   - FAR≈0 verify (best-of-frames probe vs gallery),
++ *   - opaque template blob (SIGFM serialization) for FPI_PRINT_RAW storage.
++ *
++ * All functions are C-linkage; the implementation (sigfm_engine.cpp) is C++/OpenCV.
++ * Input images are 8-bit grayscale, width*height bytes (the route-B preprocessed
++ * 64x80 frame from goodix_gm168_pp.h).
++ */
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Validated operating point (research/33, research/34). */
++#define GM168_SIGFM_TGATE      15   /* enroll cluster edge threshold            */
++#define GM168_SIGFM_MIN_ENROLL 5    /* min self-consistent presses to enrol     */
++#define GM168_SIGFM_TVERIFY    60   /* verify accept threshold (pooled FAR≈0)   */
++#define GM168_SIGFM_NR_ENROLL  14   /* presses to request during enrollment     */
++#define GM168_SIGFM_MAX_RETRY  5    /* verify press retries (K)                 */
++
++/* One press = SIFT info of its frames (rep = frame with most keypoints). */
++typedef struct SigfmPress   SigfmPress;
++/* A loaded enrollment gallery (set of accepted press templates). */
++typedef struct SigfmGallery SigfmGallery;
++
++SigfmPress *gm168_sigfm_press_new (void);
++/* Extract SIFT features from one captured frame and add it to the press. */
++void        gm168_sigfm_press_add_frame (SigfmPress *p, const uint8_t *img8, int w, int h);
++/* Keypoint count of the press's representative frame (0 if none). */
++int         gm168_sigfm_press_keypoints (const SigfmPress *p);
++/* Number of frames with extracted features in the press (diagnostics only). */
++int         gm168_sigfm_press_frames (const SigfmPress *p);
++void        gm168_sigfm_press_free (SigfmPress *p);
++
++/*
++ * Quality-gated enrollment. Given the captured presses, find the largest cluster
++ * whose members mutually match >= tgate. If it has >= min_enroll presses, serialize
++ * that cluster's templates into *out_blob (caller frees with free()) and return 0.
++ * Otherwise return -1 (finger not self-consistent — caller should ask for another
++ * finger). *out_cluster receives the cluster size for diagnostics/UX.
++ */
++int  gm168_sigfm_enroll (SigfmPress *const *presses, int n,
++                         int tgate, int min_enroll,
++                         uint8_t **out_blob, size_t *out_len, int *out_cluster);
++
++/* Load a gallery blob produced by gm168_sigfm_enroll (NULL on bad blob). */
++SigfmGallery *gm168_sigfm_gallery_load (const uint8_t *blob, size_t len);
++/* Number of templates in a loaded gallery (diagnostics only). */
++int           gm168_sigfm_gallery_size (const SigfmGallery *g);
++void          gm168_sigfm_gallery_free (SigfmGallery *g);
++
++/* Score a probe press (best over its frames × gallery). >=0 score, <0 on error. */
++int  gm168_sigfm_verify (SigfmGallery *g, const SigfmPress *probe);
++/* Score only the most recently added frame against the gallery, for
++ * incremental (early-exit) verification. Stops scanning templates once the
++ * score reaches stop_at (0 = scan all). >=0 score, <0 on error. */
++int  gm168_sigfm_verify_last_frame (SigfmGallery *g, const SigfmPress *probe,
++                                    int stop_at);
++
++/*
++ * Adaptive-gallery support: serialize a press's representative frame as one
++ * template (caller frees with free(); NULL if the press has no features), and
++ * append one such serialized template to a loaded gallery (0 on success).
++ */
++uint8_t *gm168_sigfm_press_serialize_rep (const SigfmPress *p, int *out_len);
++int      gm168_sigfm_gallery_append_template (SigfmGallery *g,
++                                              const uint8_t *data, size_t len);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index e837e56..80b524f 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -135,6 +135,16 @@ driver_sources = {
+         'drivers/goodixgm168/goodix_gm168_proto.c',
+         'drivers/goodixgm168/goodix_gm168_tls.c',
+     ),
++    # Shares the wire protocol and TLS session with goodixgm168; meson
++    # de-duplicates the sources when both drivers are enabled.
++    'goodixgm168sigfm' : files(
++        'drivers/goodixgm168sigfm/goodix_gm168_sigfm.c',
++        'drivers/goodixgm168sigfm/goodix_gm168_pp.c',
++        'drivers/goodixgm168sigfm/sigfm_engine.cpp',
++        'drivers/goodixgm168sigfm/sigfm.cpp',
++        'drivers/goodixgm168/goodix_gm168_proto.c',
++        'drivers/goodixgm168/goodix_gm168_tls.c',
++    ),
+     'goodixmoc' : files(
+         'drivers/goodixmoc/goodix.c',
+         'drivers/goodixmoc/goodix_proto.c',
+@@ -151,6 +161,7 @@ helper_sources = {
+     'aesx660': files('drivers/aesx660.c'),
+     'aes3k': files('drivers/aes3k.c'),
+     'openssl': files(),
++    'opencv': files(),
+     'pixman': files(),
+     'udev': files(),
+     'virtual': files('drivers/virtual-device-listener.c'),
+diff --git a/meson.build b/meson.build
+index e406702..0b395d3 100644
+--- a/meson.build
++++ b/meson.build
+@@ -114,6 +114,11 @@ have_spi = host_machine.system() == 'linux'
+ # Drivers
+ drivers = get_option('drivers').split(',')
+ 
++# The goodixgm168sigfm driver needs OpenCV 5 for its SIGFM (SIFT) matcher.
++# Like the SPI drivers, it is enabled automatically when its dependency is
++# present and skipped silently otherwise.
++opencv5_probe = dependency('opencv5', required: false)
++
+ drivers_info = {
+     'upektc_img': {},
+     'vfs5011': { 'endian_dependent': true },
+@@ -141,6 +146,7 @@ drivers_info = {
+     'upeksonly': {},
+     'upekts': {},
+     'goodixgm168': { 'helper': ['openssl'] },
++    'goodixgm168sigfm': { 'helper': ['openssl', 'opencv'], 'optional': not opencv5_probe.found() },
+     'goodixmoc': {},
+     'nb1010': {},
+     'fpcmoc': {},
+@@ -244,6 +250,24 @@ foreach i : driver_helpers
+         endif
+ 
+         optional_deps += openssl_dep
++    elif i == 'opencv'
++        if not opencv5_probe.found()
++            error('OpenCV 5 is required for @0@ and possibly others'.format(driver))
++        endif
++
++        # Only headers and the four modules SIGFM needs, wrapped in an
++        # anonymous dependency. Using the opencv5 pkg-config entry directly
++        # would drag its full link line (dozens of modules: viz, hdf, ...)
++        # into the library and into g-ir-scanner, which resolves pkg-config
++        # dependencies by name.
++        opencv_libs = []
++        foreach opencv_module : ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann']
++            opencv_libs += cpp.find_library(opencv_module)
++        endforeach
++        optional_deps += declare_dependency(
++            compile_args: '-I' + opencv5_probe.get_variable(pkgconfig: 'includedir'),
++            dependencies: opencv_libs,
++        )
+     elif i == 'udev'
+         install_udev_rules = true
+ 

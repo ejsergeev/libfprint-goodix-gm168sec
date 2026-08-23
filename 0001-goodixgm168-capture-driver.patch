@@ -1,0 +1,4631 @@
+diff --git a/data/autosuspend.hwdb b/data/autosuspend.hwdb
+index dcf2d11..a49f4a9 100644
+--- a/data/autosuspend.hwdb
++++ b/data/autosuspend.hwdb
+@@ -215,6 +215,11 @@ usb:v10A5p9B24*
+  ID_AUTOSUSPEND=1
+  ID_PERSIST=0
+ 
++# Supported by libfprint driver goodixgm168
++usb:v27C6p589A*
++ ID_AUTOSUSPEND=1
++ ID_PERSIST=0
++
+ # Supported by libfprint driver goodixmoc
+ usb:v27C6p5840*
+ usb:v27C6p6014*
+@@ -533,7 +538,6 @@ usb:v27C6p55A4*
+ usb:v27C6p55B4*
+ usb:v27C6p5740*
+ usb:v27C6p581A*
+-usb:v27C6p589A*
+ usb:v27C6p5E0A*
+ usb:v27C6p5F10*
+ usb:v27C6p5F91*
+diff --git a/libfprint/drivers/goodixgm168/README.md b/libfprint/drivers/goodixgm168/README.md
+new file mode 100644
+index 0000000..1a5639f
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/README.md
+@@ -0,0 +1,204 @@
++# Goodix GM168SEC
++
++Driver for the Goodix GM168SEC capacitive fingerprint sensor, USB ID
++`27c6:589a`. The sensor appears in a number of Lenovo, HP, ASUS and Xiaomi
++laptops.
++
++## Supported operations
++
++| Operation | Status |
++|---|---|
++| Open, close, activate, deactivate | works |
++| TLS-PSK session with the sensor | works |
++| Finger detection | works, sensor-driven |
++| Image capture | works, 80x64 at 500 dpi |
++| Enrolment | completes, 16 stages |
++| **Verification and identification** | **does not work reliably, see below** |
++| Cancellation | works at any point |
++| Device removal | reported as `FP_DEVICE_ERROR_REMOVED` |
++| Suspend and resume | as for every other image driver |
++
++This is an `FpImageDevice`, so templates are stored and matched by libfprint
++using NBIS. The sensor's own template storage is never touched: the driver
++sends no template command of any kind.
++
++## Verification does not work on this sensor
++
++Enrolment completes and capture produces a clean, well-contrasted image, but
++**matching does not succeed, and this driver should not be relied on for
++authentication.**
++
++The cause is the size of the capture area, not the driver. At 500 dpi an 80x64
++frame covers 4.06 by 3.25 mm, about 13 mm². Fingerprint minutiae occur at
++roughly 0.2 to 0.5 per mm², so a frame from this sensor holds only a handful
++even in principle, and NBIS discards those near the perimeter, which on a frame
++this small is most of it. Measured on hardware, `mindtct` extracts a mean of
++0.38 minutiae per frame from a real fingerprint, and rather more than that from
++a blank sensor, because it turns sensor noise into features. Bozorth3 builds a
++pairwise minutia table, so a single minutia yields no pairs and no score: an
++image scores zero even against itself.
++
++What that rules out, each tested against measurements on this hardware rather
++than assumed:
++
++* **Lowering the match threshold.** No threshold can help when the score is
++  zero, and `fpi_image_device_set_bz3_threshold` requires a threshold above
++  zero in any case.
++* **The image processing.** Removing the median filter, the blur, the
++  morphological close, or all three, changes the yield by less than one
++  minutia. Upstairs of that, the images are visibly clean.
++* **Per-device calibration.** The driver's runtime dark-frame reference
++  reproduces the calibration the vendor's driver stores for this same sensor
++  to a correlation of 0.9998. Substituting the vendor's own gain table changes
++  nothing.
++* **Combining the two frames taken per touch.** They are the same view: zero
++  displacement, correlation above 0.999, no new area.
++* **Capturing across a finger-detect re-arm** while the finger stays down.
++  Twelve pairs, all at exactly zero displacement.
++
++Raising the yield would need a larger effective area or a matcher suited to
++small areas. Both are libfprint-side concerns rather than driver concerns.
++
++## Requirements## Requirements
++
++* OpenSSL 3.0 or later. The driver is only built when the `openssl` helper
++  is available, which the build system arranges automatically.
++* A pre-shared key for the device, see below.
++
++## The pre-shared key
++
++Everything beyond the initial command handshake is carried inside a TLS 1.2
++PSK session. The key is 32 bytes, unique to each sensor, and generated when
++the device is first provisioned by the vendor's Windows driver. It is stored
++in two places, and in neither of them is it readable directly:
++
++* Sealed in the sensor's own non-volatile memory, encrypted with the Windows
++  Data Protection API under the account the vendor's driver service runs as.
++* Nowhere on the host in plaintext; the vendor's driver unseals it into
++  memory on each session.
++
++The driver therefore expects the key to have been recovered once, out of
++band, and installed as a 32-byte file:
++
++    /etc/goodix-gm168/psk.bin      mode 0600, owned by root
++
++Set `FP_GOODIX_GM168_DIR` to use a different directory, which is useful when
++running the driver as an unprivileged user for testing.
++
++### Recovering the key
++
++On first run with no `psk.bin` present, initialisation reads the sealed blob
++out of the sensor using command `0xe4` with tag `0xbb010002`, writes the 324
++bytes to `sealed.bin` in the same directory, and fails with a message
++pointing at it. This step only reads from the device; nothing is written to
++the sensor at any point.
++
++Run that first step outside a confined daemon. fprintd is started with
++`ProtectSystem=strict`, so `/etc` is read-only for it and the blob cannot be
++saved from there; it can still *read* `psk.bin` from `/etc` perfectly well
++once the key is in place, so this restriction only affects the one-off
++bootstrap. Driving the device from a short root-owned program using the
++public API is enough, and the driver reports the reason clearly if the save
++does fail.
++
++Decrypting that blob requires the Windows installation that provisioned the
++sensor, because the Data Protection API master keys are bound to it. The
++helper script distributed with the out-of-tree version of this driver
++performs the decryption via a scheduled task running as `SYSTEM`, which is
++the only account able to load another account's master keys. Copy the
++resulting 32-byte file back as `psk.bin`.
++
++Consequences worth knowing before starting:
++
++* Reinstalling Windows, or moving the sensor to a different machine,
++  regenerates the master keys and makes the sealed blob undecryptable. The
++  sensor has to be re-provisioned from Windows and the key extracted again.
++* Keep a backup of `psk.bin`. Losing it means repeating the whole procedure.
++* The key is a device credential. Anything that can read it can talk to the
++  sensor.
++
++## Protocol notes
++
++Packets have a four-byte outer header carrying a type, a little-endian
++length and a checksum. Three types are used: `0xa0` for plaintext commands
++and their acknowledgements, `0xb0` for TLS handshake records, and `0xb2` for
++TLS application records, which is how image data arrives.
++
++Command acknowledgements come in two shapes. The immediate one answers the
++command just sent and carries `0xb0` where the echoed command would be. The
++final one echoes the command itself and arrives later, usually inside the
++next command's read window; the driver drains those without treating them as
++progress.
++
++The TLS session needs several OpenSSL options turned off, because the
++firmware is a TLS 1.0-era stack retrofitted for TLS 1.2 PSK. The reasoning
++for each is documented at the call site in `goodix_gm168_tls.c`. In short:
++extended master secret and encrypt-then-MAC must be disabled to match the
++firmware's key derivation and record layer, and the ServerHello extensions
++block must be suppressed because the firmware does not include it in its
++handshake transcript.
++
++Image data arrives as 10564 bytes of TLS plaintext per frame: 80 rows of 132
++bytes, of which the first 96 carry 12-bit packed pixels and the rest is
++padding, followed by a four-byte trailer with no pixel data. There is no
++leading header; the pixel data starts at offset zero.
++
++## Limitations and known issues
++
++* **The pre-shared key cannot be obtained on Linux alone.** This is the
++  single largest limitation. It is a property of how the vendor provisions
++  the device, not of this driver.
++* **The template delete the vendor driver sends is deliberately omitted.** A
++  capture of the vendor driver shows a template delete (`0xc4`, issued twice)
++  between the handshake and the session setup. It appears in none of the
++  reverse-engineered command tables, nor in the traced cold-boot
++  initialisation sequence, nor in the traced capture loop, so its effect is
++  unknown. Testing settled whether it matters: a full frame is captured with
++  it never being sent, so it plays no part in image capture and this driver
++  does not send it. Nothing here needs to write to the sensor's template
++  storage, so it does not.
++
++  The 256-byte register write (`0x90`) that accompanies it in the same capture
++  *is* sent, because the sensor acknowledges the scan trigger but returns no
++  image data at all without it. Its payload decodes as 54 writes of a 16-bit
++  value to 37 distinct even addresses in `0x20..0xd8`, which is a register
++  file rather than a storage operation, and the vendor driver reissues it on
++  every session.
++
++  For the record, this part does not appear to match on chip. No enrol,
++  identify or template-count command occurs anywhere in the available captures
++  of the vendor driver, including a complete Windows enrolment of fourteen
++  touches, which consists only of arming finger detection and taking images.
++
++* **The sensor never reports that a finger has been lifted.** Lift detection
++  is a short read that is expected to time out, which puts a floor of a few
++  hundred milliseconds on the gap between enrolment stages.
++* **The TLS session cannot be renegotiated.** The sensor keeps its session
++  for as long as it has power and answers a fresh handshake attempt with
++  records encrypted under the old keys. The driver therefore keeps its own
++  session alive across close and open, and resets the device over USB when a
++  genuinely new session is required. As a side effect the USB interface stays
++  claimed while the device object exists, so a second process opening the
++  same sensor will see it as busy.
++* **Suspend during an active operation cancels that operation**, as with
++  every other image driver, since `FpImageDevice` does not implement the
++  suspend and resume vfuncs. Enrolment or verification has to be restarted
++  after resume. Suspending while idle is unaffected.
++* **The dark reference is captured once per session** and is not adjusted for
++  drift afterwards.
++* **The sensor area is small**, about 4x3 mm against a finger pad of roughly
++  15x12 mm, so one touch covers well under a tenth of it. Enrolment uses 16
++  stages to compensate. This is also why matching does not work; see
++  "Verification does not work on this sensor" above.
++
++## Testing
++
++`tests/test-goodixgm168-proto.c` covers packet framing, both checksums,
++acknowledgement parsing including truncated and malformed input, the image
++packet sub-header scan, and the 12-bit unpacking and transpose. It needs no
++hardware and runs as part of `meson test`.
++
++There is no recorded device test for this driver. The emulation harness
++replays a captured USB conversation, which cannot work here: the session
++keys are negotiated fresh on every run, so a recording never decrypts.
++Anything past initialisation has to be tested against the sensor itself.
+diff --git a/libfprint/drivers/goodixgm168/goodix_gm168.c b/libfprint/drivers/goodixgm168/goodix_gm168.c
+new file mode 100644
+index 0000000..2230042
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/goodix_gm168.c
+@@ -0,0 +1,2827 @@
++/*
++ * Goodix GM168SEC driver for libfprint
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * The GM168SEC is a small capacitive press sensor. All traffic other than
++ * the initial command handshake is carried inside a TLS 1.2 PSK session
++ * whose pre-shared key is unique per device; see README.md in this
++ * directory for how the key is provisioned.
++ *
++ * Operation is split across four state machines:
++ *
++ *   INIT      wake, reset, TLS handshake, sensor parameters, dark-frame
++ *             calibration, and arming of the finger-detect logic
++ *   CAPTURE   trigger a scan and reassemble one encrypted frame
++ *   REARM     put the finger-detect logic back into a state where it will
++ *             report the next touch, and wait for the finger to be lifted
++ *   RECOVER   mid-session resynchronisation when REARM itself fails
++ *
++ * Between captures the driver keeps a bulk IN read outstanding; the sensor
++ * pushes an unsolicited packet when it detects a finger.
++ */
++
++#define FP_COMPONENT "goodixgm168"
++
++#include "drivers_api.h"
++
++#include "goodix_gm168_proto.h"
++#include "goodix_gm168_tls.h"
++
++#include <gusb.h>
++#include <math.h>
++#include <string.h>
++
++/* Frame geometry lives with the wire protocol; these are local shorthands
++ * for the image-processing code below. */
++#define GM168_FRAME_W           GOODIX_GM168_IMG_WIDTH
++#define GM168_FRAME_H           GOODIX_GM168_IMG_HEIGHT
++#define GM168_FRAME_PIXELS      GOODIX_GM168_IMG_PIXELS
++#define GM168_TLS_FRAME_SIZE    GOODIX_GM168_FRAME_SIZE
++
++/* Number of dark frames averaged during init. A single frame leaves enough
++ * temporal noise to visibly degrade the final image. */
++#define GM168_BG_FRAMES         5
++
++/* USB read timeout for a command ACK. */
++#define GM168_USB_RX_TIMEOUT_MS         2000
++/* Shorter timeout for paths where the sensor answers quickly or where we
++ * re-arm the read often: TLS records, capture data, touch polling. */
++#define GM168_USB_RX_SHORT_TIMEOUT_MS   1000
++/* The FDT setup command takes the longest to acknowledge. */
++#define GM168_USB_RX_LONG_TIMEOUT_MS    3000
++#define GM168_USB_TX_TIMEOUT_MS         2000
++
++/* The sensor does not acknowledge the wake-up command; just pause. */
++#define GM168_WAKEUP_DELAY_MS           50
++/* Pacing between handshake round trips. */
++#define GM168_TLS_PUMP_DELAY_MS         10
++/* Settling time between FDT_REARM and IRQ_ARM, so the capacitive front end
++ * can discharge before finger detection is re-armed. The vendor driver uses
++ * roughly 115 ms; the extra margin covers slow USB hosts. */
++#define GM168_REARM_DELAY_MS            150
++/* Shorter settling time on the quality-gate retry path, where the finger is
++ * still on the sensor and another frame is wanted quickly. */
++#define GM168_REARM_RETRY_DELAY_MS      200
++
++/*
++ * Caps on how often a single state may re-arm its read before we declare
++ * the sensor stuck. The counter is reset whenever the state machine makes
++ * progress, so this bounds "stuck in one state", not the whole session.
++ */
++#define GM168_USB_RX_RETRY_LIMIT        60
++#define GM168_TLS_RETRY_LIMIT           60
++
++/*
++ * After this many consecutive read timeouts inside one capture, re-issue
++ * the scan trigger once: the sensor occasionally forgets it.
++ */
++#define GM168_CAP_RX_RETRIG_AFTER       2
++
++/*
++ * The sensor never reports "finger lifted", so lift detection is a bulk
++ * read that is expected to time out. Each cycle costs one poll interval,
++ * and the finger-detect logic may fire again from residual capacitance, so
++ * the number of re-arms is capped.
++ */
++#define GM168_WAIT_LIFT_MAX_REARMS      1
++#define GM168_WAIT_LIFT_POLL_MS         300
++
++/*
++ * Wall-clock ceilings for each state machine. Without them a sensor that
++ * alternates between answering, answering partially and going quiet can
++ * occupy the driver for minutes before the per-state retry caps trip.
++ * Values are roughly three times the worst time observed on healthy
++ * hardware.
++ */
++#define GM168_INIT_DEADLINE_MS          10000
++#define GM168_CAPTURE_DEADLINE_MS       2000
++#define GM168_REARM_DEADLINE_MS         3000
++#define GM168_RECOVER_DEADLINE_MS       5000
++
++/*
++ * Quality gate. The vendor driver captures continuously while a finger is
++ * present, scores each frame, and submits the best one. This driver does
++ * the same with a cheaper score: the standard deviation of the centre of
++ * the frame, which separates a real ridge pattern (roughly 45-70) from a
++ * dark or saturated frame (below 15).
++ */
++#define GM168_QUALITY_THRESH            25.0f
++#define GM168_MAX_CAPTURE_ATTEMPTS      6
++#define GM168_CAPTURE_BUDGET_MS         600
++
++G_STATIC_ASSERT (GM168_CAPTURE_DEADLINE_MS > GM168_CAPTURE_BUDGET_MS);
++G_STATIC_ASSERT (GM168_INIT_DEADLINE_MS > GM168_USB_RX_TIMEOUT_MS);
++G_STATIC_ASSERT (GM168_REARM_DEADLINE_MS >
++                 GM168_REARM_DELAY_MS +
++                 (GM168_WAIT_LIFT_MAX_REARMS + 1) * GM168_WAIT_LIFT_POLL_MS * 2);
++
++/* Directory holding psk.bin, overridable so the driver can be exercised
++ * without root privileges. */
++#define GM168_PSK_DIR_ENV       "FP_GOODIX_GM168_DIR"
++#define GM168_PSK_DIR_DEFAULT   "/etc/goodix-gm168"
++
++enum init_states {
++  INIT_WAKEUP = 0,
++  INIT_WAKEUP_DELAY,
++  INIT_RESET,
++  INIT_RESET_ACK,
++  INIT_VERSION,
++  INIT_VERSION_ACK,
++  /* If no pre-shared key was found on disk, read the sealed blob out of the
++   * sensor so that it can be decrypted on the machine that provisioned it,
++   * then fail with instructions. Otherwise skip straight to the handshake. */
++  INIT_PSK_GATE,
++  INIT_PSK_READ_SEND,
++  INIT_PSK_READ_RECV,
++  INIT_TLS_START,
++  INIT_TLS_START_ACK,
++  INIT_TLS_RX,
++  INIT_TLS_DELAY,
++  INIT_TLS_TX_PULL,
++  INIT_SET_PARAM,
++  INIT_SET_PARAM_ACK,
++  INIT_SESSION,
++  INIT_SESSION_ACK,
++  INIT_READ_REG,
++  INIT_READ_REG_ACK,
++  INIT_ARM,
++  INIT_ARM_ACK,
++  INIT_FDT,
++  INIT_FDT_ACK,
++  INIT_BG_TRIG,
++  INIT_BG_RX,
++  INIT_BG_PROCESS,
++  INIT_BG_LOOP_CHECK,
++  INIT_BG_REARM_34_1,
++  INIT_BG_REARM_34_1_ACK,
++  INIT_BG_REARM_34_2,
++  INIT_BG_REARM_34_2_ACK,
++  INIT_BG_REARM_DELAY,
++  INIT_BG_REARM_AE,
++  INIT_BG_REARM_AE_ACK,
++  INIT_BG_REARM_32,
++  INIT_BG_REARM_32_ACK,
++  INIT_NUM_STATES
++};
++
++enum capture_states {
++  CAP_TRIG = 0,
++  CAP_RX,
++  CAP_PROCESS,
++  CAP_NUM_STATES
++};
++
++enum rearm_states {
++  REARM_34_1 = 0,
++  REARM_34_1_ACK,
++  REARM_34_2,
++  REARM_34_2_ACK,
++  REARM_DELAY,
++  REARM_AE,
++  REARM_AE_ACK,
++  REARM_32,
++  REARM_32_ACK,
++  REARM_WAIT_LIFT,
++  REARM_NUM_STATES
++};
++
++enum recover_states {
++  RECOVER_SESSION = 0,
++  RECOVER_SESSION_ACK,
++  RECOVER_ARM,
++  RECOVER_ARM_ACK,
++  RECOVER_FDT,
++  RECOVER_FDT_ACK,
++  RECOVER_34_1,
++  RECOVER_34_1_ACK,
++  RECOVER_34_2,
++  RECOVER_34_2_ACK,
++  RECOVER_DELAY,
++  RECOVER_AE,
++  RECOVER_AE_ACK,
++  RECOVER_32,
++  RECOVER_32_ACK,
++  RECOVER_NUM_STATES
++};
++
++struct _FpiDeviceGoodixGm168
++{
++  FpImageDevice   parent;
++
++  GoodixGm168Tls  tls;
++
++  /* Decrypted image data for the frame currently being assembled. */
++  guint8         *img_buf;
++  gsize           img_len;
++  gsize           img_cap;
++  /* Raw bytes read from the bulk IN endpoint, awaiting packet framing. */
++  GByteArray     *stitch_buf;
++  /* Scratch space for TLS plaintext, sized for one bulk read. */
++  guint8         *tls_dec_buf;
++
++  /* TRUE while a touch-detection read is outstanding. */
++  gboolean        poll_pending;
++  /* Cancelled by deactivate so in-flight reads abort promptly instead of
++   * riding out their individual timeouts. */
++  GCancellable   *io_cancellable;
++
++  int             tls_retry;
++  int             ack_retry;
++  int             capture_rx_timeouts;
++
++  gboolean        deactivating;
++  gboolean        awaiting_finger;
++  gboolean        capture_active;
++  gboolean        device_removed;
++
++  /* Averaged dark reference, GM168_FRAME_PIXELS values in 64x80 row-major
++   * order, or NULL until the calibration loop completes. */
++  guint16        *background;
++  /* Accumulator used while averaging, freed once background is computed. */
++  guint32        *background_sum;
++  int             bg_frames_captured;
++
++  /* Sealed pre-shared key read back from the sensor when no key was found
++   * on disk. Ciphertext only; it is written to disk for the user to decrypt
++   * elsewhere and is never used directly. */
++  guint8          sealed_psk[GOODIX_GM168_SEALED_PSK_LEN];
++  guint32         sealed_offset;
++
++  /* Best frame seen so far within the current touch, and the bookkeeping
++   * for the quality gate. All of this is reset when a touch is detected. */
++  FpImage        *best_img;
++  gfloat          best_quality;
++  int             capture_attempt;
++  gint64          capture_start_us;
++
++  /* The sensor delivers a noticeably better template if two frames are
++   * taken per touch without re-arming in between, which is what the vendor
++   * driver does during enrolment. This holds the first frame while the
++   * second is captured. */
++  FpImage        *dual_pending_img;
++  gfloat          dual_pending_quality;
++  gboolean        dual_in_second;
++
++  /* Deadline for the state machine that is currently running, or 0. */
++  gint64          ssm_deadline_us;
++};
++
++G_DECLARE_FINAL_TYPE (FpiDeviceGoodixGm168, fpi_device_goodixgm168, FPI,
++                      DEVICE_GOODIXGM168, FpImageDevice)
++G_DEFINE_TYPE (FpiDeviceGoodixGm168, fpi_device_goodixgm168, FP_TYPE_IMAGE_DEVICE)
++
++static void start_polling (FpiDeviceGoodixGm168 *self);
++static void start_capture_ssm (FpiDeviceGoodixGm168 *self);
++static void start_rearm_ssm (FpiDeviceGoodixGm168 *self,
++                             GError               *capture_error,
++                             FpImage              *img);
++static void start_rearm_retry_ssm (FpiDeviceGoodixGm168 *self);
++static void start_recover_ssm (FpiDeviceGoodixGm168 *self);
++
++/* ------------------------------------------------------------------------
++ * Pre-shared key storage
++ * ---------------------------------------------------------------------- */
++
++static char *
++psk_dir (void)
++{
++  const char *dir = g_getenv (GM168_PSK_DIR_ENV);
++
++  return g_strdup (dir != NULL ? dir : GM168_PSK_DIR_DEFAULT);
++}
++
++/*
++ * Load the pre-shared key from psk.bin. A missing file is the expected
++ * first-run state and is reported as a plain FALSE, not an error.
++ */
++static gboolean
++load_psk (FpiDeviceGoodixGm168 *self)
++{
++  g_autofree char *dir = psk_dir ();
++  g_autofree char *path = g_build_filename (dir, "psk.bin", NULL);
++  g_autofree gchar *buf = NULL;
++  g_autoptr(GError) error = NULL;
++  gsize len = 0;
++
++  if (!g_file_get_contents (path, &buf, &len, &error))
++    {
++      if (!g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
++        fp_warn ("cannot read %s: %s", path, error->message);
++
++      return FALSE;
++    }
++
++  if (len != GOODIX_GM168_PSK_LEN)
++    {
++      fp_warn ("%s has wrong size %" G_GSIZE_FORMAT ", expected %d",
++               path, len, GOODIX_GM168_PSK_LEN);
++      return FALSE;
++    }
++
++  goodix_gm168_tls_set_psk (&self->tls, (const guint8 *) buf, len);
++  fp_dbg ("pre-shared key loaded from %s", path);
++
++  return TRUE;
++}
++
++static gboolean
++save_sealed_psk (const guint8 *blob,
++                 gsize         len,
++                 char        **out_path,
++                 GError      **error)
++{
++  g_autofree char *dir = psk_dir ();
++
++  if (g_mkdir_with_parents (dir, 0755) != 0)
++    {
++      g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (errno),
++                   "cannot create %s: %s", dir, g_strerror (errno));
++      return FALSE;
++    }
++
++  *out_path = g_build_filename (dir, "sealed.bin", NULL);
++
++  return g_file_set_contents (*out_path, (const gchar *) blob, (gssize) len,
++                              error);
++}
++
++/* ------------------------------------------------------------------------
++ * Image pipeline
++ *
++ * This reproduces the vendor preprocessor closely enough that NBIS gets a
++ * usable image. Each stage was validated against frames captured from the
++ * vendor driver.
++ * ---------------------------------------------------------------------- */
++
++/* Window matching the ridge period, as used by the vendor preprocessor. */
++#define GM168_ENV_WIN   11
++#define GM168_ENV_HALF  (GM168_ENV_WIN / 2)
++
++/*
++ * Fixed-pattern noise removal: subtract the dark reference and recentre so
++ * the result still fits an unsigned 12-bit range. Without this, per-column
++ * noise dominates the envelope window further down the pipeline and the
++ * output collapses into noise.
++ */
++static void
++bg_subtract (const guint16 *raw,
++             const guint16 *bg,
++             guint16       *out)
++{
++  if (bg == NULL)
++    {
++      memcpy (out, raw, sizeof (guint16) * GM168_FRAME_PIXELS);
++      return;
++    }
++
++  for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++    {
++      gint32 d = (gint32) raw[i] - (gint32) bg[i] + 0x800;
++
++      out[i] = (guint16) CLAMP (d, 0, 0xfff);
++    }
++}
++
++/*
++ * 3x3 median filter, in place. Removes isolated hot pixels whose temporal
++ * noise does not average out over GM168_BG_FRAMES. Being edge preserving,
++ * it does not soften ridges. Borders pass through unchanged.
++ */
++static void
++median3x3 (guint16 *buf)
++{
++  g_autofree guint16 *tmp = g_new (guint16, GM168_FRAME_PIXELS);
++
++  memcpy (tmp, buf, sizeof (guint16) * GM168_FRAME_PIXELS);
++
++  for (int y = 1; y < GM168_FRAME_H - 1; y++)
++    {
++      for (int x = 1; x < GM168_FRAME_W - 1; x++)
++        {
++          guint16 window[9];
++          int n = 0;
++
++          for (int dy = -1; dy <= 1; dy++)
++            for (int dx = -1; dx <= 1; dx++)
++              window[n++] = tmp[(y + dy) * GM168_FRAME_W + (x + dx)];
++
++          /* Insertion sort; nine elements is far too few for anything
++           * cleverer to pay off. */
++          for (int i = 1; i < 9; i++)
++            {
++              guint16 v = window[i];
++              int j = i - 1;
++
++              while (j >= 0 && window[j] > v)
++                {
++                  window[j + 1] = window[j];
++                  j--;
++                }
++              window[j + 1] = v;
++            }
++
++          buf[y * GM168_FRAME_W + x] = window[4];
++        }
++    }
++}
++
++/* 3x3 binomial blur with kernel (1,2,1; 2,4,2; 1,2,1)/16. */
++static void
++binomial3x3 (const guint16 *src,
++             guint16       *out)
++{
++  memcpy (out, src, sizeof (guint16) * GM168_FRAME_PIXELS);
++
++  for (int y = 1; y < GM168_FRAME_H - 1; y++)
++    {
++      for (int x = 1; x < GM168_FRAME_W - 1; x++)
++        {
++          int s = src[(y - 1) * GM168_FRAME_W + (x - 1)]
++                  + 2 * src[(y - 1) * GM168_FRAME_W + x]
++                  + src[(y - 1) * GM168_FRAME_W + (x + 1)]
++                  + 2 * src[y * GM168_FRAME_W + (x - 1)]
++                  + 4 * src[y * GM168_FRAME_W + x]
++                  + 2 * src[y * GM168_FRAME_W + (x + 1)]
++                  + src[(y + 1) * GM168_FRAME_W + (x - 1)]
++                  + 2 * src[(y + 1) * GM168_FRAME_W + x]
++                  + src[(y + 1) * GM168_FRAME_W + (x + 1)];
++
++          out[y * GM168_FRAME_W + x] = (guint16) ((s + 8) >> 4);
++        }
++    }
++}
++
++/* Horizontal sliding-window minimum and maximum, edges clamped. */
++static void
++envelope_h (const guint16 *src,
++            guint16       *low,
++            guint16       *high)
++{
++  for (int y = 0; y < GM168_FRAME_H; y++)
++    {
++      const guint16 *row = src + y * GM168_FRAME_W;
++
++      for (int x = 0; x < GM168_FRAME_W; x++)
++        {
++          guint16 lo = G_MAXUINT16, hi = 0;
++
++          for (int dx = -GM168_ENV_HALF; dx <= GM168_ENV_HALF; dx++)
++            {
++              guint16 v = row[CLAMP (x + dx, 0, GM168_FRAME_W - 1)];
++
++              lo = MIN (lo, v);
++              hi = MAX (hi, v);
++            }
++
++          low[y * GM168_FRAME_W + x] = lo;
++          high[y * GM168_FRAME_W + x] = hi;
++        }
++    }
++}
++
++/* Vertical sliding-window minimum and maximum, edges clamped. */
++static void
++envelope_v (const guint16 *src,
++            guint16       *low,
++            guint16       *high)
++{
++  for (int x = 0; x < GM168_FRAME_W; x++)
++    {
++      for (int y = 0; y < GM168_FRAME_H; y++)
++        {
++          guint16 lo = G_MAXUINT16, hi = 0;
++
++          for (int dy = -GM168_ENV_HALF; dy <= GM168_ENV_HALF; dy++)
++            {
++              guint16 v = src[CLAMP (y + dy, 0, GM168_FRAME_H - 1) *
++                              GM168_FRAME_W + x];
++
++              lo = MIN (lo, v);
++              hi = MAX (hi, v);
++            }
++
++          low[y * GM168_FRAME_W + x] = lo;
++          high[y * GM168_FRAME_W + x] = hi;
++        }
++    }
++}
++
++/* Merge the horizontal and vertical envelopes into the vertical buffers. */
++static void
++envelope_combine (const guint16 *low_h,
++                  const guint16 *high_h,
++                  guint16       *low_v,
++                  guint16       *high_v)
++{
++  for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++    {
++      low_v[i] = MIN (low_v[i], low_h[i]);
++      high_v[i] = MAX (high_v[i], high_h[i]);
++    }
++}
++
++/*
++ * Morphological close over an X-shaped stencil: the pixel itself plus those
++ * of its four diagonal neighbours that exist. The upper envelope is eroded
++ * and the lower one dilated, which closes the single-pixel gaps that the
++ * sliding-window envelopes leave behind.
++ */
++static void
++morph_close_x5 (const guint16 *low_in,
++                const guint16 *high_in,
++                guint16       *low_out,
++                guint16       *high_out)
++{
++  for (int y = 0; y < GM168_FRAME_H; y++)
++    {
++      for (int x = 0; x < GM168_FRAME_W; x++)
++        {
++          int i = y * GM168_FRAME_W + x;
++          guint16 hi = high_in[i];
++          guint16 lo = low_in[i];
++          gboolean top = y == 0;
++          gboolean bottom = y == GM168_FRAME_H - 1;
++          gboolean left = x == 0;
++          gboolean right = x == GM168_FRAME_W - 1;
++          int neighbours[4];
++          int n = 0;
++
++          if (!top && !left)
++            neighbours[n++] = (y - 1) * GM168_FRAME_W + (x - 1);
++          if (!top && !right)
++            neighbours[n++] = (y - 1) * GM168_FRAME_W + (x + 1);
++          if (!bottom && !left)
++            neighbours[n++] = (y + 1) * GM168_FRAME_W + (x - 1);
++          if (!bottom && !right)
++            neighbours[n++] = (y + 1) * GM168_FRAME_W + (x + 1);
++
++          for (int k = 0; k < n; k++)
++            {
++              hi = MIN (hi, high_in[neighbours[k]]);
++              lo = MAX (lo, low_in[neighbours[k]]);
++            }
++
++          high_out[i] = hi;
++          low_out[i] = lo;
++        }
++    }
++}
++
++/*
++ * Normalise each pixel against its local envelope and invert to the
++ * polarity NBIS expects. Where the envelope has collapsed there is no
++ * contrast to recover, so emit mid grey rather than amplifying noise into
++ * ridges that NBIS would mistake for minutiae.
++ */
++static void
++local_stretch (const guint16 *signal,
++               const guint16 *low,
++               const guint16 *high,
++               guint8        *out)
++{
++  for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++    {
++      gint32 denom = (gint32) high[i] - (gint32) low[i];
++
++      if (denom <= 0)
++        {
++          out[i] = 0x80;
++        }
++      else
++        {
++          gint32 v = ((gint32) signal[i] - (gint32) low[i]) * 255 / denom;
++
++          out[i] = (guint8) (0xff - CLAMP (v, 0, 255));
++        }
++    }
++}
++
++/*
++ * Turn one raw frame into the 8-bit image handed to libfprint.
++ *
++ *   raw, bg -> subtract, median -> blur -> horizontal and vertical
++ *   envelopes -> combine -> morphological close -> per-pixel stretch
++ */
++static void
++envelope_stretch (const guint16 *raw,
++                  const guint16 *bg,
++                  guint8        *out)
++{
++  g_autofree guint16 *src = g_new (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *smoothed = g_new (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *low_h = g_new (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *high_h = g_new (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *low_v = g_new (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *high_v = g_new (guint16, GM168_FRAME_PIXELS);
++
++  bg_subtract (raw, bg, src);
++  if (bg != NULL)
++    median3x3 (src);
++
++  binomial3x3 (src, smoothed);
++  envelope_h (smoothed, low_h, high_h);
++  envelope_v (smoothed, low_v, high_v);
++  envelope_combine (low_h, high_h, low_v, high_v);
++  morph_close_x5 (low_v, high_v, low_h, high_h);
++  local_stretch (smoothed, low_h, high_h, out);
++}
++
++/*
++ * Score a frame. Real fingerprints spread out over a wide range of values
++ * after the stretch, whereas dark, empty or saturated frames sit close to a
++ * constant. Only the centre is measured: the outer border of this sensor is
++ * dominated by falloff and hot pixels. A frame that is mostly clamped to
++ * either extreme scores zero, because its deviation is high but meaningless.
++ */
++static gfloat
++quality_metric (const guint8 *img)
++{
++  const int x0 = 16, x1 = 64;
++  const int y0 = 8, y1 = 56;
++  const int n = (x1 - x0) * (y1 - y0);
++  guint32 sum = 0;
++  int saturated = 0;
++  gfloat mean, ssd = 0.0f;
++
++  for (int y = y0; y < y1; y++)
++    {
++      for (int x = x0; x < x1; x++)
++        {
++          guint8 v = img[y * GM168_FRAME_W + x];
++
++          sum += v;
++          if (v <= 2 || v >= 253)
++            saturated++;
++        }
++    }
++
++  if ((gfloat) saturated / (gfloat) n > 0.30f)
++    return 0.0f;
++
++  mean = (gfloat) sum / (gfloat) n;
++  for (int y = y0; y < y1; y++)
++    {
++      for (int x = x0; x < x1; x++)
++        {
++          gfloat d = (gfloat) img[y * GM168_FRAME_W + x] - mean;
++
++          ssd += d * d;
++        }
++    }
++
++  return sqrtf (ssd / (gfloat) n);
++}
++
++/* ------------------------------------------------------------------------
++ * Shared transport helpers
++ * ---------------------------------------------------------------------- */
++
++static void
++append_decrypted (FpiDeviceGoodixGm168 *self,
++                  const guint8         *data,
++                  gsize                 len)
++{
++  if (self->img_len + len > self->img_cap)
++    {
++      gsize needed = self->img_len + len;
++      gsize new_cap = self->img_cap == 0 ? 65536 : self->img_cap * 2;
++
++      self->img_buf = g_realloc (self->img_buf, MAX (new_cap, needed));
++      self->img_cap = MAX (new_cap, needed);
++    }
++
++  memcpy (self->img_buf + self->img_len, data, len);
++  self->img_len += len;
++}
++
++/*
++ * Terminal USB error classes. Returns TRUE when the error has been consumed
++ * and the state machine already marked failed, in which case the caller
++ * must return immediately.
++ */
++static gboolean
++handle_fatal_usb_error (FpiDeviceGoodixGm168 *self,
++                        FpiSsm               *ssm,
++                        GError              **error,
++                        const char           *where)
++{
++  if (error == NULL || *error == NULL)
++    return FALSE;
++
++  if (!g_error_matches (*error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
++    return FALSE;
++
++  fp_warn ("%s: device disappeared", where);
++  self->device_removed = TRUE;
++  fpi_ssm_mark_failed (ssm,
++                       fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED,
++                                                 "device disappeared during %s: %s",
++                                                 where, (*error)->message));
++  g_clear_error (error);
++
++  return TRUE;
++}
++
++static void
++ssm_deadline_set (FpiDeviceGoodixGm168 *self,
++                  guint                 ms)
++{
++  self->ssm_deadline_us = ms > 0
++                          ? g_get_monotonic_time () + (gint64) ms * G_TIME_SPAN_MILLISECOND
++                          : 0;
++}
++
++/*
++ * Checked at the top of every state handler. Returns TRUE, having failed
++ * the state machine, once the deadline has passed.
++ */
++static gboolean
++ssm_deadline_expired (FpiDeviceGoodixGm168 *self,
++                      FpiSsm               *ssm,
++                      const char           *name)
++{
++  if (self->ssm_deadline_us == 0)
++    return FALSE;
++  if (g_get_monotonic_time () < self->ssm_deadline_us)
++    return FALSE;
++
++  fp_warn ("%s state machine exceeded its deadline", name);
++  self->ssm_deadline_us = 0;
++  fpi_ssm_mark_failed (ssm,
++                       fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                 "%s state machine exceeded its deadline",
++                                                 name));
++
++  return TRUE;
++}
++
++static void
++ssm_advance_cb (FpDevice *device,
++                gpointer  user_data)
++{
++  fpi_ssm_next_state (user_data);
++}
++
++/*
++ * Walk a raw bulk-IN buffer and hand every TLS-bearing packet to OpenSSL.
++ * Command ACKs are skipped over. Used on paths where the payload is only
++ * needed to advance the handshake, not to assemble an image.
++ */
++static gboolean
++feed_tls_from_buffer (FpiDeviceGoodixGm168 *self,
++                      const guint8         *buf,
++                      gsize                 len,
++                      GError              **error)
++{
++  gsize offset = 0;
++
++  while (offset + 4 <= len)
++    {
++      guint8 type = buf[offset];
++      guint16 inner_len = (guint16) buf[offset + 1] |
++                          ((guint16) buf[offset + 2] << 8);
++      gsize pkt_len = (gsize) 4 + inner_len;
++
++      if (inner_len == 0 || offset + pkt_len > len)
++        break;
++
++      if (type == GOODIX_GM168_PKT_TLS)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = goodix_gm168_decode_tls (buf + offset, pkt_len,
++                                                       &tls_len);
++
++          if (tls != NULL && tls_len > 0 &&
++              !goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++            return FALSE;
++        }
++      else if (type == GOODIX_GM168_PKT_IMG)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = goodix_gm168_decode_img (buf + offset, pkt_len,
++                                                       &tls_len);
++
++          if (tls != NULL && tls_len > 0 &&
++              !goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++            return FALSE;
++        }
++      else if (type != GOODIX_GM168_PKT_CMD)
++        {
++          break;
++        }
++
++      offset += pkt_len;
++    }
++
++  return TRUE;
++}
++
++/*
++ * Consume packets from stitch_buf, decrypting image data into img_buf.
++ * Returns TRUE when a whole frame is available. Sets @error only on a TLS
++ * failure; running out of buffered data is a normal outcome.
++ */
++static gboolean
++consume_image_packets (FpiDeviceGoodixGm168 *self,
++                       GError              **error)
++{
++  GByteArray *sb = self->stitch_buf;
++
++  while (sb->len > 0)
++    {
++      guint8 type = sb->data[0];
++      guint16 inner_len;
++      guint32 pkt_len;
++
++      if (sb->len < 4)
++        break;
++
++      inner_len = (guint16) sb->data[1] | ((guint16) sb->data[2] << 8);
++      pkt_len = 4u + inner_len;
++
++      if (type != GOODIX_GM168_PKT_TLS && type != GOODIX_GM168_PKT_IMG &&
++          type != GOODIX_GM168_PKT_CMD)
++        {
++          /* Resynchronise by dropping a single byte, so that a corrupted
++           * byte mid-stream does not cost us the rest of the buffer. */
++          fp_dbg ("unexpected packet type 0x%02x, resynchronising", type);
++          g_byte_array_remove_range (sb, 0, 1);
++          continue;
++        }
++
++      if (inner_len == 0 || sb->len < pkt_len)
++        break;
++
++      if (type != GOODIX_GM168_PKT_CMD)
++        {
++          guint16 tls_len = 0;
++          const guint8 *tls = type == GOODIX_GM168_PKT_TLS
++                              ? goodix_gm168_decode_tls (sb->data, pkt_len, &tls_len)
++                              : goodix_gm168_decode_img (sb->data, pkt_len, &tls_len);
++
++          if (tls != NULL && tls_len > 0)
++            {
++              gssize decrypted;
++
++              if (!goodix_gm168_tls_feed (&self->tls, tls, tls_len, error))
++                return FALSE;
++
++              decrypted = goodix_gm168_tls_recv (&self->tls, self->tls_dec_buf,
++                                                 GOODIX_GM168_EP_IN_SIZE, error);
++              if (decrypted < 0)
++                return FALSE;
++              if (decrypted > 0)
++                append_decrypted (self, self->tls_dec_buf, (gsize) decrypted);
++            }
++        }
++
++      g_byte_array_remove_range (sb, 0, pkt_len);
++
++      if (self->img_len >= (gsize) GM168_TLS_FRAME_SIZE)
++        return TRUE;
++    }
++
++  return self->img_len >= (gsize) GM168_TLS_FRAME_SIZE;
++}
++
++static FpiUsbTransfer *
++new_bulk_in_transfer (FpDevice *device,
++                      FpiSsm   *ssm)
++{
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++
++  fpi_usb_transfer_fill_bulk (transfer, GOODIX_GM168_EP_IN,
++                              GOODIX_GM168_EP_IN_SIZE);
++  fpi_usb_transfer_set_short_error (transfer, FALSE);
++  transfer->ssm = ssm;
++
++  return transfer;
++}
++
++static void ack_cb (FpiUsbTransfer *transfer,
++                    FpDevice       *device,
++                    gpointer        user_data,
++                    GError         *error);
++
++/*
++ * Re-arm the ACK read for the same state, unless we are shutting down or
++ * the retry budget is exhausted. Returns FALSE when the state machine has
++ * been failed instead.
++ */
++static gboolean
++ack_resubmit_or_fail (FpiDeviceGoodixGm168 *self,
++                      FpDevice             *device,
++                      FpiSsm               *ssm,
++                      const char           *reason)
++{
++  FpiUsbTransfer *transfer;
++
++  if (self->deactivating)
++    {
++      fpi_ssm_mark_failed (ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                     "cancelled while deactivating"));
++      return FALSE;
++    }
++
++  if (++self->ack_retry > GM168_USB_RX_RETRY_LIMIT)
++    {
++      fpi_ssm_mark_failed (ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "sensor stuck (%s): %d reads made no progress",
++                                                     reason, self->ack_retry));
++      return FALSE;
++    }
++
++  transfer = new_bulk_in_transfer (device, ssm);
++  fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                           self->io_cancellable, ack_cb, NULL);
++
++  return TRUE;
++}
++
++/*
++ * Validate a command ACK and advance the state machine.
++ *
++ * ACKs come in two shapes. The immediate one, which carries 0xb0 in place
++ * of the echoed command, is the real answer to the command just sent. The
++ * final one echoes the command itself and arrives later, typically inside
++ * the next state's read window; it must be drained without being treated as
++ * progress, otherwise every plaintext command shifts the state machine by
++ * one.
++ */
++static void
++ack_cb (FpiUsbTransfer *transfer,
++        FpDevice       *device,
++        gpointer        user_data,
++        GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autoptr(GError) tls_error = NULL;
++  guint8 type;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "command ACK"))
++        return;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_error_free (error);
++      else
++        fpi_ssm_mark_failed (transfer->ssm, error);
++
++      return;
++    }
++
++  if (transfer->actual_length == 0)
++    {
++      ack_resubmit_or_fail (self, device, transfer->ssm, "empty packet");
++      return;
++    }
++
++  type = transfer->buffer[0];
++
++  if (type == GOODIX_GM168_PKT_CMD)
++    {
++      if (transfer->actual_length >= 5 &&
++          transfer->buffer[4] != GOODIX_GM168_PKT_TLS)
++        {
++          fp_dbg ("draining trailing ACK for command 0x%02x", transfer->buffer[4]);
++          ack_resubmit_or_fail (self, device, transfer->ssm, "trailing ACK");
++          return;
++        }
++
++      if (transfer->actual_length >= 9)
++        fp_dbg ("acknowledged command 0x%02x with status 0x%02x",
++                transfer->buffer[7], transfer->buffer[8]);
++
++      if (transfer->actual_length >= 9 &&
++          transfer->buffer[8] == GOODIX_GM168_STATUS_BAD_CMD)
++        {
++          fpi_ssm_mark_failed (transfer->ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "sensor rejected command 0x%02x",
++                                                         transfer->buffer[7]));
++          return;
++        }
++    }
++  else if (type != GOODIX_GM168_PKT_IMG)
++    {
++      /* A handshake record or other traffic arriving out of band. Feed it
++       * to OpenSSL and keep waiting for the ACK. */
++      if (!feed_tls_from_buffer (self, transfer->buffer,
++                                 transfer->actual_length, &tls_error))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++          return;
++        }
++
++      ack_resubmit_or_fail (self, device, transfer->ssm, "non-ACK packet");
++      return;
++    }
++
++  if (!feed_tls_from_buffer (self, transfer->buffer, transfer->actual_length,
++                             &tls_error))
++    {
++      fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++      return;
++    }
++
++  self->ack_retry = 0;
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++send_cmd_cb (FpiUsbTransfer *transfer,
++             FpDevice       *device,
++             gpointer        user_data,
++             GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "command send"))
++        return;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_error_free (error);
++      else
++        fpi_ssm_mark_failed (transfer->ssm, error);
++
++      return;
++    }
++
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++send_cmd (FpiSsm       *ssm,
++          FpDevice     *device,
++          guint8        cmd,
++          const guint8 *payload,
++          guint16       payload_len)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++  guint32 pkt_len = 0;
++  guint8 *pkt = goodix_gm168_encode_cmd (cmd, payload, payload_len, &pkt_len);
++
++  fpi_usb_transfer_fill_bulk_full (transfer, GOODIX_GM168_EP_OUT, pkt, pkt_len,
++                                   g_free);
++  transfer->ssm = ssm;
++  fpi_usb_transfer_submit (transfer, GM168_USB_TX_TIMEOUT_MS,
++                           self->io_cancellable, send_cmd_cb, NULL);
++}
++
++static void
++recv_ack (FpiSsm   *ssm,
++          FpDevice *device,
++          guint     timeout_ms)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++  fpi_usb_transfer_submit (transfer, timeout_ms, self->io_cancellable, ack_cb,
++                           NULL);
++}
++
++/* ------------------------------------------------------------------------
++ * Initialisation
++ * ---------------------------------------------------------------------- */
++
++/*
++ * Find the ACK for a specific command inside a raw read. The sensor mixes
++ * handshake records and trailing ACKs into the stream, so the buffer has to
++ * be walked rather than just examined at offset zero.
++ */
++static gboolean
++find_ack_for (const guint8  *buf,
++              gsize          len,
++              guint8         want_cmd,
++              guint8        *status,
++              const guint8 **extra,
++              guint16       *extra_len)
++{
++  gsize offset = 0;
++
++  while (offset + 4 <= len)
++    {
++      guint8 type = buf[offset];
++      guint16 inner_len = (guint16) buf[offset + 1] |
++                          ((guint16) buf[offset + 2] << 8);
++      gsize pkt_len = (gsize) 4 + inner_len;
++
++      if (inner_len == 0 || offset + pkt_len > len)
++        return FALSE;
++
++      if (type == GOODIX_GM168_PKT_CMD)
++        {
++          guint8 echo;
++
++          if (goodix_gm168_decode_ack (buf + offset, pkt_len, &echo, status,
++                                       extra, extra_len) && echo == want_cmd)
++            return TRUE;
++        }
++
++      offset += pkt_len;
++    }
++
++  return FALSE;
++}
++
++static void psk_read_rx_cb (FpiUsbTransfer *transfer,
++                            FpDevice       *device,
++                            gpointer        user_data,
++                            GError         *error);
++
++/*
++ * Collect one chunk of the sealed pre-shared key. Once all of it has been
++ * read it is written to disk and initialisation fails with instructions,
++ * because the blob still has to be decrypted on the machine that
++ * provisioned the sensor.
++ */
++static void
++psk_read_rx_cb (FpiUsbTransfer *transfer,
++                FpDevice       *device,
++                gpointer        user_data,
++                GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autofree char *path = NULL;
++  GError *save_error = NULL;
++  const guint8 *extra = NULL;
++  guint16 extra_len = 0;
++  guint8 status = 0;
++  guint32 chunk;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "sealed key read"))
++        return;
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (!find_ack_for (transfer->buffer, transfer->actual_length,
++                     GOODIX_GM168_CMD_SPEC_DATA, &status, &extra, &extra_len))
++    {
++      FpiUsbTransfer *next;
++
++      /* A stale ACK or a handshake record; wait for our own answer. The
++       * generic helper cannot be used here because it would route the next
++       * packet into ack_cb and skip this state. */
++      if (self->deactivating)
++        {
++          fpi_ssm_mark_failed (transfer->ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                         "cancelled while deactivating"));
++          return;
++        }
++
++      if (++self->ack_retry > GM168_USB_RX_RETRY_LIMIT)
++        {
++          fpi_ssm_mark_failed (transfer->ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "no answer to sealed key read after %d attempts",
++                                                         self->ack_retry));
++          return;
++        }
++
++      next = new_bulk_in_transfer (device, transfer->ssm);
++      fpi_usb_transfer_submit (next, GM168_USB_RX_TIMEOUT_MS,
++                               self->io_cancellable, psk_read_rx_cb, NULL);
++      return;
++    }
++
++  if (status != GOODIX_GM168_STATUS_OK || extra_len < 8)
++    {
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "sealed key read refused, status 0x%02x",
++                                                     status));
++      return;
++    }
++
++  /* extra holds [tag echo: 4][length: 4][data] with little-endian fields. */
++  chunk = (guint32) extra[4] | ((guint32) extra[5] << 8) |
++          ((guint32) extra[6] << 16) | ((guint32) extra[7] << 24);
++
++  if (chunk > (guint32) (extra_len - 8) ||
++      self->sealed_offset + chunk > sizeof (self->sealed_psk))
++    {
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "sealed key chunk out of range: %u bytes at offset %u",
++                                                     chunk, self->sealed_offset));
++      return;
++    }
++
++  memcpy (self->sealed_psk + self->sealed_offset, extra + 8, chunk);
++  self->sealed_offset += chunk;
++  self->ack_retry = 0;
++
++  if (self->sealed_offset < sizeof (self->sealed_psk))
++    {
++      fpi_ssm_jump_to_state (transfer->ssm, INIT_PSK_READ_SEND);
++      return;
++    }
++
++  if (!save_sealed_psk (self->sealed_psk, sizeof (self->sealed_psk), &path,
++                        &save_error))
++    {
++      /*
++       * Reached whenever the caller cannot write to the key directory. A
++       * daemon is the normal case: fprintd runs under ProtectSystem=strict,
++       * which leaves /etc read-only for it. The key itself is still
++       * readable from there, so only this one-off bootstrap step needs to
++       * run somewhere less confined.
++       */
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                     "no pre-shared key is provisioned, and the sealed key "
++                                                     "read from the sensor could not be saved: %s. Run the "
++                                                     "provisioning step directly rather than through a "
++                                                     "confined daemon.",
++                                                     save_error->message));
++      g_error_free (save_error);
++      return;
++    }
++
++  fpi_ssm_mark_failed (transfer->ssm,
++                       fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                 "no pre-shared key is provisioned. The sealed key was "
++                                                 "written to %s; decrypt it on the system that "
++                                                 "provisioned this sensor and install the result as "
++                                                 "psk.bin alongside it.",
++                                                 path));
++}
++
++static void
++tls_rx_cb (FpiUsbTransfer *transfer,
++           FpDevice       *device,
++           gpointer        user_data,
++           GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autoptr(GError) tls_error = NULL;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "handshake read"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          fpi_ssm_jump_to_state (transfer->ssm,
++                                 goodix_gm168_tls_handshake_done (&self->tls)
++                                 ? INIT_SET_PARAM : INIT_TLS_RX);
++          return;
++        }
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (transfer->actual_length > 0 &&
++      !feed_tls_from_buffer (self, transfer->buffer, transfer->actual_length,
++                             &tls_error))
++    {
++      fpi_ssm_mark_failed (transfer->ssm, g_steal_pointer (&tls_error));
++      return;
++    }
++
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++tls_tx_cb (FpiUsbTransfer *transfer,
++           FpDevice       *device,
++           gpointer        user_data,
++           GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "handshake send"))
++        return;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_error_free (error);
++      else
++        fpi_ssm_mark_failed (transfer->ssm, error);
++
++      return;
++    }
++
++  /* Keep draining until OpenSSL has nothing more to send. */
++  fpi_ssm_jump_to_state (transfer->ssm, INIT_TLS_TX_PULL);
++}
++
++/*
++ * Accumulate dark frames. The read is expected to need several attempts
++ * before a whole frame has arrived, and a timeout is not an error here.
++ */
++static void
++bg_rx_cb (FpiUsbTransfer *transfer,
++          FpDevice       *device,
++          gpointer        user_data,
++          GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpiUsbTransfer *next;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "calibration read"))
++        return;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, error);
++          return;
++        }
++
++      if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        fp_warn ("calibration read failed: %s", error->message);
++
++      g_error_free (error);
++    }
++  else if (transfer->actual_length > 0)
++    {
++      g_byte_array_append (self->stitch_buf, transfer->buffer,
++                           transfer->actual_length);
++    }
++
++  if (self->stitch_buf->len >= (gsize) GM168_TLS_FRAME_SIZE)
++    {
++      self->ack_retry = 0;
++      fpi_ssm_next_state (transfer->ssm);
++      return;
++    }
++
++  fp_dbg ("calibration frame: %u of %d bytes so far",
++          self->stitch_buf->len, GM168_TLS_FRAME_SIZE);
++
++  if (self->deactivating)
++    {
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                     "cancelled while deactivating"));
++      return;
++    }
++
++  /*
++   * This callback re-arms itself without advancing the state machine, so the
++   * deadline check at the top of the state handler is never reached while a
++   * frame fails to arrive. Repeat it here, or a silent sensor would hold
++   * initialisation for the full retry budget instead of the deadline.
++   */
++  if (ssm_deadline_expired (self, transfer->ssm, "calibration"))
++    return;
++
++  if (++self->ack_retry > GM168_USB_RX_RETRY_LIMIT)
++    {
++      fpi_ssm_mark_failed (transfer->ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "calibration stalled with %u of %d bytes",
++                                                     self->stitch_buf->len,
++                                                     GM168_TLS_FRAME_SIZE));
++      return;
++    }
++
++  next = new_bulk_in_transfer (device, transfer->ssm);
++  fpi_usb_transfer_submit (next, GM168_USB_RX_TIMEOUT_MS, self->io_cancellable,
++                           bg_rx_cb, NULL);
++}
++
++static void
++init_run_state (FpiSsm   *ssm,
++                FpDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autoptr(GError) error = NULL;
++
++  if (ssm_deadline_expired (self, ssm, "initialisation"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case INIT_WAKEUP:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_WAKEUP, NULL, 0);
++      break;
++
++    case INIT_WAKEUP_DELAY:
++      fpi_device_add_timeout (device, GM168_WAKEUP_DELAY_MS, ssm_advance_cb,
++                              ssm, NULL);
++      break;
++
++    case INIT_RESET:
++      {
++        /* Clears MCU session state. Without it the sensor keeps answering
++         * later requests with stale handshake packets. */
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_RESET_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_VERSION:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_VERSION, NULL, 0);
++      break;
++
++    case INIT_VERSION_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_PSK_GATE:
++      if (goodix_gm168_tls_has_psk (&self->tls))
++        {
++          fpi_ssm_jump_to_state (ssm, INIT_TLS_START);
++        }
++      else
++        {
++          fp_warn ("no pre-shared key found, reading the sealed key from the sensor");
++          self->sealed_offset = 0;
++          fpi_ssm_next_state (ssm);
++        }
++      break;
++
++    case INIT_PSK_READ_SEND:
++      {
++        /* Body for command 0xe4: chunk size, offset, tag and a reserved
++         * word, all little-endian. */
++        guint32 remaining = GOODIX_GM168_SEALED_PSK_LEN - self->sealed_offset;
++        guint32 want = MIN (remaining, (guint32) GOODIX_GM168_SEALED_PSK_CHUNK);
++        guint8 body[16] = { 0 };
++
++        body[0] = want & 0xff;
++        body[1] = (want >> 8) & 0xff;
++        body[4] = self->sealed_offset & 0xff;
++        body[5] = (self->sealed_offset >> 8) & 0xff;
++        body[8] = GOODIX_GM168_SEALED_PSK_TAG & 0xff;
++        body[9] = (GOODIX_GM168_SEALED_PSK_TAG >> 8) & 0xff;
++        body[10] = (GOODIX_GM168_SEALED_PSK_TAG >> 16) & 0xff;
++        body[11] = (GOODIX_GM168_SEALED_PSK_TAG >> 24) & 0xff;
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SPEC_DATA, body, sizeof (body));
++      }
++      break;
++
++    case INIT_PSK_READ_RECV:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                                 self->io_cancellable, psk_read_rx_cb, NULL);
++      }
++      break;
++
++    case INIT_TLS_START:
++      {
++        const guint8 payload[] = { 0x00, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_TLS_START, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_TLS_START_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_TLS_RX:
++      if (goodix_gm168_tls_handshake_done (&self->tls))
++        {
++          self->tls_retry = 0;
++          fpi_ssm_jump_to_state (ssm, INIT_SET_PARAM);
++        }
++      else if (++self->tls_retry > GM168_TLS_RETRY_LIMIT)
++        {
++          fpi_ssm_mark_failed (ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "TLS handshake did not complete after %d round trips",
++                                                         GM168_TLS_RETRY_LIMIT));
++        }
++      else
++        {
++          FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++          fpi_usb_transfer_submit (transfer, GM168_USB_RX_SHORT_TIMEOUT_MS,
++                                   self->io_cancellable, tls_rx_cb, NULL);
++        }
++      break;
++
++    case INIT_TLS_DELAY:
++      /* Paces the handshake; the firmware drops records that arrive back to
++       * back too quickly. */
++      fpi_device_add_timeout (device, GM168_TLS_PUMP_DELAY_MS, ssm_advance_cb,
++                              ssm, NULL);
++      break;
++
++    case INIT_TLS_TX_PULL:
++      {
++        gsize pending = goodix_gm168_tls_pull (&self->tls, self->tls_dec_buf,
++                                               GOODIX_GM168_EP_IN_SIZE);
++
++        if (pending > 0)
++          {
++            FpiUsbTransfer *transfer = fpi_usb_transfer_new (device);
++            guint32 pkt_len = 0;
++            guint8 *pkt = goodix_gm168_encode_tls (self->tls_dec_buf,
++                                                   (guint16) pending, &pkt_len);
++
++            fpi_usb_transfer_fill_bulk_full (transfer, GOODIX_GM168_EP_OUT, pkt,
++                                             pkt_len, g_free);
++            transfer->ssm = ssm;
++            fpi_usb_transfer_submit (transfer, GM168_USB_TX_TIMEOUT_MS,
++                                     self->io_cancellable, tls_tx_cb, NULL);
++          }
++        else if (goodix_gm168_tls_handshake_done (&self->tls))
++          {
++            self->tls_retry = 0;
++            fpi_ssm_jump_to_state (ssm, INIT_SET_PARAM);
++          }
++        else
++          {
++            fpi_ssm_jump_to_state (ssm, INIT_TLS_RX);
++          }
++      }
++      break;
++
++    case INIT_SET_PARAM:
++      /* The sensor returns no image data until its registers have been
++       * configured, so this has to happen before anything else. */
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SET_PARAM,
++                goodix_gm168_set_param, goodix_gm168_set_param_len);
++      break;
++
++    case INIT_SET_PARAM_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_SESSION:
++      {
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_SESSION_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_READ_REG:
++      {
++        /* Read MCU register 0: the payload is the register address, little
++         * endian, and the answer carries its value. The vendor driver does
++         * this once per session. The value is not used here, but the read is
++         * kept because it is part of the sequence the sensor expects. */
++        const guint8 payload[] = { 0x00, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_READ_REG, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_READ_REG_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_ARM:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_ARM_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_FDT:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case INIT_FDT_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_LONG_TIMEOUT_MS);
++      break;
++
++    case INIT_BG_TRIG:
++      self->img_len = 0;
++      g_byte_array_set_size (self->stitch_buf, 0);
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SCAN_TRIGGER,
++                goodix_gm168_capture_payload, goodix_gm168_capture_payload_len);
++      break;
++
++    case INIT_BG_RX:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                                 self->io_cancellable, bg_rx_cb, NULL);
++      }
++      break;
++
++    case INIT_BG_PROCESS:
++      if (!consume_image_packets (self, &error))
++        {
++          if (error != NULL)
++            {
++              fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
++              break;
++            }
++
++          /* Not a whole frame yet. Read more rather than triggering a fresh
++           * scan, which would discard what has already arrived. */
++          fpi_ssm_jump_to_state (ssm, INIT_BG_RX);
++          break;
++        }
++
++      {
++        guint16 frame[GM168_FRAME_PIXELS];
++
++        if (goodix_gm168_decode_frame (self->img_buf, self->img_len, frame))
++          {
++            if (self->background_sum == NULL)
++              self->background_sum = g_new0 (guint32, GM168_FRAME_PIXELS);
++
++            for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++              self->background_sum[i] += frame[i];
++
++            self->bg_frames_captured++;
++          }
++        else
++          {
++            fp_warn ("could not decode calibration frame");
++          }
++
++        self->img_len = 0;
++        fpi_ssm_next_state (ssm);
++      }
++      break;
++
++    case INIT_BG_LOOP_CHECK:
++      /*
++       * Loop back for more dark frames. Re-arming must not happen between
++       * them: it moves the sensor into its wait-for-touch state, after
++       * which a direct scan trigger never answers. The re-arm chain below
++       * therefore runs exactly once, after the last frame.
++       */
++      if (self->bg_frames_captured < GM168_BG_FRAMES)
++        {
++          fpi_ssm_jump_to_state (ssm, INIT_BG_TRIG);
++        }
++      else
++        {
++          guint16 *background = g_new (guint16, GM168_FRAME_PIXELS);
++
++          for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++            {
++              background[i] = (guint16) (self->background_sum[i] /
++                                         (guint32) self->bg_frames_captured);
++            }
++
++          g_free (self->background);
++          self->background = background;
++          g_clear_pointer (&self->background_sum, g_free);
++          fp_dbg ("averaged %d calibration frames", self->bg_frames_captured);
++          fpi_ssm_next_state (ssm);
++        }
++      break;
++
++    case INIT_BG_REARM_34_1:
++    case INIT_BG_REARM_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case INIT_BG_REARM_34_1_ACK:
++    case INIT_BG_REARM_34_2_ACK:
++    case INIT_BG_REARM_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case INIT_BG_REARM_DELAY:
++      fpi_device_add_timeout (device, GM168_REARM_DELAY_MS, ssm_advance_cb, ssm,
++                              NULL);
++      break;
++
++    case INIT_BG_REARM_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_BG_REARM_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case INIT_BG_REARM_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++static void
++init_completed (FpiSsm   *ssm,
++                FpDevice *device,
++                GError   *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  self->ssm_deadline_us = 0;
++
++  if (error != NULL)
++    {
++      fp_warn ("initialisation failed: %s", error->message);
++      fpi_image_device_activate_complete (FP_IMAGE_DEVICE (device), error);
++      return;
++    }
++
++  fp_dbg ("sensor initialised and armed");
++  fpi_image_device_activate_complete (FP_IMAGE_DEVICE (device), NULL);
++}
++
++/* ------------------------------------------------------------------------
++ * Capture
++ * ---------------------------------------------------------------------- */
++
++static void
++capture_rx_cb (FpiUsbTransfer *transfer,
++               FpDevice       *device,
++               gpointer        user_data,
++               GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "capture read"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++
++          /* The sensor sometimes drops the scan trigger, for instance after
++           * a soft reset mid-capture. Re-issue it once; further timeouts
++           * fall through to the capture budget and the deadline. */
++          if (++self->capture_rx_timeouts == GM168_CAP_RX_RETRIG_AFTER)
++            {
++              fp_dbg ("re-issuing the scan trigger after %d timeouts",
++                      self->capture_rx_timeouts);
++              fpi_ssm_jump_to_state (transfer->ssm, CAP_TRIG);
++            }
++          else
++            {
++              fpi_ssm_jump_to_state (transfer->ssm, CAP_RX);
++            }
++
++          return;
++        }
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        g_error_free (error);
++      else
++        fpi_ssm_mark_failed (transfer->ssm, error);
++
++      return;
++    }
++
++  self->capture_rx_timeouts = 0;
++  g_byte_array_append (self->stitch_buf, transfer->buffer,
++                       transfer->actual_length);
++  fpi_ssm_next_state (transfer->ssm);
++}
++
++static void
++capture_run_state (FpiSsm   *ssm,
++                   FpDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autoptr(GError) error = NULL;
++
++  if (ssm_deadline_expired (self, ssm, "capture"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case CAP_TRIG:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_SCAN_TRIGGER,
++                goodix_gm168_capture_payload, goodix_gm168_capture_payload_len);
++      break;
++
++    case CAP_RX:
++      {
++        FpiUsbTransfer *transfer;
++        gint64 elapsed_ms;
++        gint64 remaining_ms;
++
++        /*
++         * Bound the read by what is left of the capture budget, so that a
++         * sensor going quiet mid-frame does not burn time the quality gate
++         * was going to need. The floor gives one last attempt even when the
++         * budget is nominally spent; the accept check afterwards deals with
++         * an exhausted budget cleanly.
++         */
++        elapsed_ms = self->capture_start_us > 0
++                     ? (g_get_monotonic_time () - self->capture_start_us) / 1000
++                     : 0;
++        remaining_ms = MAX ((gint64) GM168_CAPTURE_BUDGET_MS - elapsed_ms, 50);
++
++        transfer = new_bulk_in_transfer (device, ssm);
++        fpi_usb_transfer_submit (transfer,
++                                 (guint) MIN ((gint64) GM168_USB_RX_SHORT_TIMEOUT_MS,
++                                              remaining_ms),
++                                 self->io_cancellable, capture_rx_cb, NULL);
++      }
++      break;
++
++    case CAP_PROCESS:
++      if (consume_image_packets (self, &error))
++        fpi_ssm_mark_completed (ssm);
++      else if (error != NULL)
++        fpi_ssm_mark_failed (ssm, g_steal_pointer (&error));
++      else
++        fpi_ssm_jump_to_state (ssm, CAP_RX);
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++/*
++ * Build an FpImage from the frame that has just been assembled.
++ */
++static FpImage *
++build_image (FpiDeviceGoodixGm168 *self)
++{
++  g_autofree guint16 *raw = g_new (guint16, GM168_FRAME_PIXELS);
++  FpImage *image;
++
++  if (!goodix_gm168_decode_frame (self->img_buf, self->img_len, raw))
++    return NULL;
++
++  image = fp_image_new (GM168_FRAME_W, GM168_FRAME_H);
++  image->flags = FPI_IMAGE_PARTIAL | FPI_IMAGE_COLORS_INVERTED;
++  /* NBIS needs to know the resolution; this sensor is 500 dpi. */
++  image->ppmm = 19.685;
++
++  envelope_stretch (raw, self->background, image->data);
++
++  return image;
++}
++
++static void
++capture_completed (FpiSsm   *ssm,
++                   FpDevice *device,
++                   GError   *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpImageDevice *image_device = FP_IMAGE_DEVICE (device);
++  FpImage *image;
++  gfloat quality;
++  gint64 elapsed_ms;
++  gboolean accept;
++
++  self->ssm_deadline_us = 0;
++  self->capture_active = FALSE;
++
++  if (error != NULL)
++    {
++      FpImage *fallback;
++      gfloat fallback_quality;
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          g_error_free (error);
++          return;
++        }
++
++      /*
++       * If an earlier attempt within this touch produced a usable frame,
++       * submit it rather than losing the whole stage. This is what keeps
++       * enrolment moving when the sensor stops answering after one bad
++       * frame, and it also covers a failed second dual capture.
++       */
++      fallback = self->best_img != NULL ? self->best_img : self->dual_pending_img;
++      fallback_quality = self->best_img != NULL ? self->best_quality
++                         : self->dual_pending_quality;
++
++      if (fallback != NULL)
++        {
++          self->best_img = NULL;
++          self->dual_pending_img = NULL;
++          self->best_quality = 0.0f;
++          self->dual_pending_quality = 0.0f;
++          self->dual_in_second = FALSE;
++          self->capture_attempt = 0;
++
++          fp_dbg ("capture failed mid-retry, submitting best frame (score %.2f): %s",
++                  fallback_quality, error->message);
++          g_error_free (error);
++          start_rearm_ssm (self, NULL, fallback);
++          return;
++        }
++
++      fpi_image_device_session_error (image_device, error);
++      start_rearm_ssm (self, NULL, NULL);
++      return;
++    }
++
++  image = build_image (self);
++  if (image == NULL)
++    {
++      start_rearm_ssm (self, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID),
++                       NULL);
++      return;
++    }
++
++  quality = quality_metric (image->data);
++  elapsed_ms = (g_get_monotonic_time () - self->capture_start_us) / 1000;
++  self->capture_attempt++;
++
++  fp_dbg ("capture attempt %d scored %.2f after %" G_GINT64_FORMAT " ms",
++          self->capture_attempt, quality, elapsed_ms);
++
++  /* Always keep one frame, so the give-up paths have something to submit
++   * even if every attempt scored zero. */
++  if (self->best_img == NULL || quality > self->best_quality)
++    {
++      g_clear_object (&self->best_img);
++      self->best_img = image;
++      self->best_quality = quality;
++    }
++  else
++    {
++      g_clear_object (&image);
++    }
++
++  /*
++   * Stop retrying when the frame is good enough, when we have tried often
++   * enough, or when the budget is spent. A first frame that scored zero is
++   * also accepted: it means the sensor was saturated, and it does not
++   * deliver a fresh frame within the short retry window afterwards.
++   * Submitting lets NBIS reject it and prompt the user, which is far better
++   * than stalling until the deadline.
++   */
++  accept = self->best_quality == 0.0f ||
++           self->best_quality >= GM168_QUALITY_THRESH ||
++           self->capture_attempt >= GM168_MAX_CAPTURE_ATTEMPTS ||
++           elapsed_ms >= GM168_CAPTURE_BUDGET_MS;
++
++  if (!accept)
++    {
++      start_rearm_retry_ssm (self);
++      return;
++    }
++
++  /*
++   * Take a second frame without re-arming: the finger is still down and the
++   * finger-detect logic has already been consumed by the first capture.
++   * Two frames per touch roughly doubles the minutiae yield, which matters
++   * a great deal on a sensor this small.
++   */
++  if (!self->dual_in_second)
++    {
++      self->dual_pending_img = self->best_img;
++      self->dual_pending_quality = self->best_quality;
++      self->best_img = NULL;
++      self->best_quality = 0.0f;
++      self->capture_attempt = 0;
++      self->dual_in_second = TRUE;
++
++      start_capture_ssm (self);
++      return;
++    }
++
++  /* Both frames are in; keep the better one. */
++  self->dual_in_second = FALSE;
++
++  if (self->best_quality > self->dual_pending_quality)
++    {
++      g_clear_object (&self->dual_pending_img);
++      image = g_steal_pointer (&self->best_img);
++      quality = self->best_quality;
++    }
++  else
++    {
++      g_clear_object (&self->best_img);
++      image = g_steal_pointer (&self->dual_pending_img);
++      quality = self->dual_pending_quality;
++    }
++
++  self->best_quality = 0.0f;
++  self->dual_pending_quality = 0.0f;
++  self->capture_attempt = 0;
++
++  if (image != NULL)
++    {
++      fp_dbg ("submitting frame with score %.2f", quality);
++      start_rearm_ssm (self, NULL, image);
++    }
++  else
++    {
++      start_rearm_ssm (self, fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID),
++                       NULL);
++    }
++}
++
++static void
++start_capture_ssm (FpiDeviceGoodixGm168 *self)
++{
++  FpiSsm *ssm;
++
++  self->img_len = 0;
++  self->capture_active = TRUE;
++  self->capture_rx_timeouts = 0;
++  g_byte_array_set_size (self->stitch_buf, 0);
++
++  ssm_deadline_set (self, GM168_CAPTURE_DEADLINE_MS);
++  ssm = fpi_ssm_new (FP_DEVICE (self), capture_run_state, CAP_NUM_STATES);
++  fpi_ssm_start (ssm, capture_completed);
++}
++
++/* ------------------------------------------------------------------------
++ * Touch detection
++ * ---------------------------------------------------------------------- */
++
++static void
++poll_cb (FpiUsbTransfer *transfer,
++         FpDevice       *device,
++         gpointer        user_data,
++         GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpImageDevice *image_device = FP_IMAGE_DEVICE (device);
++
++  /* Cleared up front: every restart path below calls start_polling(), which
++   * needs to see that no read is outstanding any more. */
++  self->poll_pending = FALSE;
++
++  if (error != NULL)
++    {
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE))
++        {
++          fp_warn ("device disappeared while waiting for a finger");
++          self->device_removed = TRUE;
++          g_error_free (error);
++          fpi_image_device_session_error (image_device,
++                                          fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
++          return;
++        }
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          if (!self->deactivating && self->awaiting_finger)
++            start_polling (self);
++          return;
++        }
++
++      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          g_error_free (error);
++          return;
++        }
++
++      fp_warn ("waiting for a finger failed: %s", error->message);
++      fpi_image_device_session_error (image_device, error);
++      return;
++    }
++
++  if (goodix_gm168_is_touch_event (transfer->buffer, transfer->actual_length))
++    {
++      fp_dbg ("finger detected");
++
++      /* Start the quality gate from a clean slate. */
++      g_clear_object (&self->best_img);
++      g_clear_object (&self->dual_pending_img);
++      self->best_quality = 0.0f;
++      self->dual_pending_quality = 0.0f;
++      self->dual_in_second = FALSE;
++      self->capture_attempt = 0;
++      self->capture_start_us = g_get_monotonic_time ();
++
++      fpi_image_device_report_finger_status (image_device, TRUE);
++      start_capture_ssm (self);
++      return;
++    }
++
++  /* Anything else, including handshake leftovers, is not a touch. */
++  if (!self->deactivating && self->awaiting_finger && !self->capture_active)
++    start_polling (self);
++}
++
++static void
++start_polling (FpiDeviceGoodixGm168 *self)
++{
++  FpiUsbTransfer *transfer;
++
++  if (self->deactivating || self->device_removed)
++    return;
++
++  /* Both poll_cb and change_state can ask for this; two concurrent reads on
++   * the same endpoint would race. */
++  if (self->poll_pending)
++    return;
++
++  transfer = new_bulk_in_transfer (FP_DEVICE (self), NULL);
++  self->poll_pending = TRUE;
++  fpi_usb_transfer_submit (transfer, GM168_USB_RX_SHORT_TIMEOUT_MS,
++                           self->io_cancellable, poll_cb, NULL);
++}
++
++/* ------------------------------------------------------------------------
++ * Re-arming and lift detection
++ * ---------------------------------------------------------------------- */
++
++typedef struct
++{
++  /* Error to report, or image to submit, once re-arming has finished.
++   * At most one of the two is set. */
++  GError   *error;
++  FpImage  *image;
++
++  /* Set on the quality-gate retry path: skip the finger-off report and the
++   * image submission, and start another capture instead. */
++  gboolean  retry;
++
++  /* Set when the lift-detection read saw the finger-detect logic fire,
++   * meaning it has been consumed and must be re-armed before we go back to
++   * polling, or the sensor will appear to have frozen. */
++  gboolean  consumed_touch;
++
++  /* How many times lift detection has already gone back to re-arm. Capped,
++   * to break out of the loop where residual capacitance keeps re-triggering
++   * detection immediately after every re-arm. */
++  int       rearm_count;
++
++  /* Set once the cap is reached: re-arm once more, then finish without
++   * waiting, so polling resumes with finger detection armed. */
++  gboolean  rearm_only;
++} RearmData;
++
++static void
++rearm_data_free (RearmData *data)
++{
++  g_clear_error (&data->error);
++  g_clear_object (&data->image);
++  g_free (data);
++}
++
++/*
++ * Wait for the finger to be lifted. The sensor never says so explicitly, so
++ * a short read that times out is the signal.
++ */
++static void
++wait_lift_cb (FpiUsbTransfer *transfer,
++              FpDevice       *device,
++              gpointer        user_data,
++              GError         *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  RearmData *data = fpi_ssm_get_data (transfer->ssm);
++  FpiUsbTransfer *next;
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "lift detection"))
++        return;
++
++      if (!g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          fpi_ssm_mark_failed (transfer->ssm, error);
++          return;
++        }
++
++      g_error_free (error);
++
++      if (!data->consumed_touch)
++        {
++          fp_dbg ("finger lifted");
++          fpi_ssm_next_state (transfer->ssm);
++          return;
++        }
++
++      data->consumed_touch = FALSE;
++
++      if (data->rearm_count < GM168_WAIT_LIFT_MAX_REARMS)
++        {
++          data->rearm_count++;
++          fpi_ssm_jump_to_state (transfer->ssm, REARM_32);
++        }
++      else
++        {
++          /* Detection is currently disarmed and we have stopped waiting, so
++           * arm it one last time and finish immediately afterwards. */
++          data->rearm_only = TRUE;
++          fpi_ssm_jump_to_state (transfer->ssm, REARM_32);
++        }
++
++      return;
++    }
++
++  /*
++   * The deadline is normally only checked when a state changes, but this
++   * callback re-arms itself without advancing, so a finger that stays down
++   * would never reach that check. Repeat it here so that a stuck sensor
++   * still escalates to recovery.
++   */
++  if (ssm_deadline_expired (self, transfer->ssm, "lift detection"))
++    return;
++
++  if (goodix_gm168_is_touch_event (transfer->buffer, transfer->actual_length))
++    {
++      /* Detection fired and this read consumed it. */
++      data->consumed_touch = TRUE;
++    }
++  else if (transfer->actual_length >= GOODIX_GM168_TOUCH_PKT_LEN &&
++           transfer->buffer[0] == GOODIX_GM168_PKT_CMD &&
++           transfer->buffer[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP)
++    {
++      /* A finger-detect packet with a non-touch status is an explicit lift. */
++      fp_dbg ("finger lifted, status 0x%02x",
++              transfer->buffer[GOODIX_GM168_TOUCH_STATUS_OFF]);
++      fpi_ssm_next_state (transfer->ssm);
++      return;
++    }
++
++  next = new_bulk_in_transfer (device, transfer->ssm);
++  fpi_usb_transfer_submit (next, GM168_WAIT_LIFT_POLL_MS, self->io_cancellable,
++                           wait_lift_cb, NULL);
++}
++
++static void
++rearm_run_state (FpiSsm   *ssm,
++                 FpDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  RearmData *data = fpi_ssm_get_data (ssm);
++
++  if (ssm_deadline_expired (self, ssm, "re-arm"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case REARM_34_1:
++    case REARM_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case REARM_34_1_ACK:
++    case REARM_34_2_ACK:
++    case REARM_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case REARM_DELAY:
++      /* The retry path knows the finger is still down and wants another
++       * frame within the capture budget, so it waits less. */
++      fpi_device_add_timeout (device,
++                              data->retry ? GM168_REARM_RETRY_DELAY_MS
++                              : GM168_REARM_DELAY_MS,
++                              ssm_advance_cb, ssm, NULL);
++      break;
++
++    case REARM_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case REARM_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case REARM_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case REARM_WAIT_LIFT:
++      if (data->retry || data->rearm_only)
++        {
++          /* Either the finger is deliberately still down, or detection has
++           * just been re-armed and there is nothing left to wait for. */
++          fpi_ssm_next_state (ssm);
++        }
++      else
++        {
++          FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++          fpi_usb_transfer_submit (transfer, GM168_WAIT_LIFT_POLL_MS,
++                                   self->io_cancellable, wait_lift_cb, NULL);
++        }
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++static void
++rearm_completed (FpiSsm   *ssm,
++                 FpDevice *device,
++                 GError   *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  FpImageDevice *image_device = FP_IMAGE_DEVICE (device);
++  RearmData *data = fpi_ssm_get_data (ssm);
++
++  self->ssm_deadline_us = 0;
++
++  if (error != NULL)
++    {
++      /*
++       * Re-arming is itself the first line of recovery between captures, so
++       * if it fails the sensor is genuinely out of step. Escalate rather
++       * than swallowing the error, and report the finger as lifted so that
++       * libfprint is not left holding a stale finger-on state.
++       */
++      fp_warn ("re-arm failed, attempting recovery: %s", error->message);
++      g_error_free (error);
++      g_clear_error (&data->error);
++      g_clear_object (&data->image);
++      fpi_image_device_report_finger_status (image_device, FALSE);
++      start_recover_ssm (self);
++      return;
++    }
++
++  if (data->retry)
++    {
++      if (!self->deactivating && self->awaiting_finger)
++        start_capture_ssm (self);
++      return;
++    }
++
++  fpi_image_device_report_finger_status (image_device, FALSE);
++
++  if (data->error != NULL)
++    fpi_image_device_session_error (image_device, g_steal_pointer (&data->error));
++  else if (data->image != NULL)
++    fpi_image_device_image_captured (image_device, g_steal_pointer (&data->image));
++
++  if (!self->deactivating && self->awaiting_finger)
++    start_polling (self);
++}
++
++static void
++start_rearm_ssm_full (FpiDeviceGoodixGm168 *self,
++                      GError               *capture_error,
++                      FpImage              *image,
++                      gboolean              retry)
++{
++  FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), rearm_run_state,
++                             REARM_NUM_STATES);
++  RearmData *data = g_new0 (RearmData, 1);
++
++  data->error = capture_error;
++  data->image = image;
++  data->retry = retry;
++
++  ssm_deadline_set (self, GM168_REARM_DEADLINE_MS);
++  fpi_ssm_set_data (ssm, data, (GDestroyNotify) rearm_data_free);
++  fpi_ssm_start (ssm, rearm_completed);
++}
++
++static void
++start_rearm_ssm (FpiDeviceGoodixGm168 *self,
++                 GError               *capture_error,
++                 FpImage              *image)
++{
++  start_rearm_ssm_full (self, capture_error, image, FALSE);
++}
++
++/*
++ * Re-arm without ending the touch: no finger-off report, no image handed
++ * over, and a fresh capture started once it finishes. Used by the quality
++ * gate when it wants another frame.
++ */
++static void
++start_rearm_retry_ssm (FpiDeviceGoodixGm168 *self)
++{
++  start_rearm_ssm_full (self, NULL, NULL, TRUE);
++}
++
++/* ------------------------------------------------------------------------
++ * Recovery
++ *
++ * Runs when re-arming itself fails. It repeats the parts of initialisation
++ * that can bring the sensor back without disturbing what is expensive to
++ * rebuild: the TLS session stays up, because a session reset at this point
++ * does not make the sensor re-handshake, and the dark reference is reused.
++ * If this fails too there is nothing left short of a full re-initialisation,
++ * so the error is surfaced to libfprint.
++ * ---------------------------------------------------------------------- */
++
++static void
++recover_run_state (FpiSsm   *ssm,
++                   FpDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  if (ssm_deadline_expired (self, ssm, "recovery"))
++    return;
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case RECOVER_SESSION:
++      {
++        const guint8 payload[] = { 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_SESSION_INIT, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case RECOVER_SESSION_ACK:
++    case RECOVER_ARM_ACK:
++    case RECOVER_32_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case RECOVER_ARM:
++    case RECOVER_AE:
++      {
++        const guint8 payload[] = { 0x00, 0x01, 0x00 };
++
++        send_cmd (ssm, device, GOODIX_GM168_CMD_IRQ_ARM, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case RECOVER_FDT:
++    case RECOVER_32:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_SETUP, goodix_gm168_fdt_setup,
++                goodix_gm168_fdt_setup_len);
++      break;
++
++    case RECOVER_FDT_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_LONG_TIMEOUT_MS);
++      break;
++
++    case RECOVER_34_1:
++    case RECOVER_34_2:
++      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
++                goodix_gm168_fdt_rearm_len);
++      break;
++
++    case RECOVER_34_1_ACK:
++    case RECOVER_34_2_ACK:
++    case RECOVER_AE_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_SHORT_TIMEOUT_MS);
++      break;
++
++    case RECOVER_DELAY:
++      fpi_device_add_timeout (device, GM168_REARM_DELAY_MS, ssm_advance_cb, ssm,
++                              NULL);
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++static void
++recover_completed (FpiSsm   *ssm,
++                   FpDevice *device,
++                   GError   *error)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  self->ssm_deadline_us = 0;
++
++  if (error != NULL)
++    {
++      fp_warn ("recovery failed: %s", error->message);
++      fpi_image_device_session_error (FP_IMAGE_DEVICE (device), error);
++      return;
++    }
++
++  fp_dbg ("sensor recovered");
++
++  /* The quality gate was tracking a touch that recovery interrupted. */
++  g_clear_object (&self->best_img);
++  g_clear_object (&self->dual_pending_img);
++  self->best_quality = 0.0f;
++  self->dual_pending_quality = 0.0f;
++  self->dual_in_second = FALSE;
++  self->capture_attempt = 0;
++  self->capture_start_us = 0;
++
++  if (!self->deactivating && self->awaiting_finger)
++    start_polling (self);
++}
++
++static void
++start_recover_ssm (FpiDeviceGoodixGm168 *self)
++{
++  FpiSsm *ssm;
++
++  ssm_deadline_set (self, GM168_RECOVER_DEADLINE_MS);
++  ssm = fpi_ssm_new (FP_DEVICE (self), recover_run_state, RECOVER_NUM_STATES);
++  fpi_ssm_start (ssm, recover_completed);
++}
++
++/* ------------------------------------------------------------------------
++ * Image device entry points
++ * ---------------------------------------------------------------------- */
++
++static void
++dev_open (FpImageDevice *device)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_usb_device_claim_interface (fpi_device_get_usb_device (FP_DEVICE (device)),
++                                GOODIX_GM168_INTERFACE, 0, &error);
++
++  /* The interface is deliberately left claimed by dev_close(), so re-opening
++   * the same device reports it as busy. That is not a failure. */
++  if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_BUSY))
++    g_clear_error (&error);
++
++  fpi_image_device_open_complete (device, g_steal_pointer (&error));
++}
++
++static void
++dev_close (FpImageDevice *device)
++{
++  /*
++   * Neither the TLS session nor the USB interface is torn down here. The
++   * sensor keeps its side of the session indefinitely and will not
++   * renegotiate: a fresh handshake attempt is answered with records
++   * encrypted under the old keys. Holding on to both lets the next
++   * activation reuse the live session, and the slow path in dev_activate
++   * resets the device over USB when a genuinely fresh session is needed.
++   * Everything is released in the finalizer.
++   */
++  fpi_image_device_close_complete (device, NULL);
++}
++
++static void
++dev_activate (FpImageDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++  g_autoptr(GError) error = NULL;
++  GUsbDevice *usb_device;
++  FpiSsm *ssm;
++
++  self->deactivating = FALSE;
++  self->device_removed = FALSE;
++  self->capture_active = FALSE;
++  self->ack_retry = 0;
++  self->sealed_offset = 0;
++
++  g_clear_object (&self->best_img);
++  g_clear_object (&self->dual_pending_img);
++  self->best_quality = 0.0f;
++  self->dual_pending_quality = 0.0f;
++  self->dual_in_second = FALSE;
++  self->capture_attempt = 0;
++  self->capture_start_us = 0;
++
++  g_clear_object (&self->io_cancellable);
++  self->io_cancellable = g_cancellable_new ();
++
++  if (self->stitch_buf == NULL)
++    self->stitch_buf = g_byte_array_new ();
++  if (self->tls_dec_buf == NULL)
++    self->tls_dec_buf = g_malloc (GOODIX_GM168_EP_IN_SIZE);
++
++  /*
++   * Reuse a live session where possible. libfprint deactivates and
++   * reactivates between enrolment stages, and the sensor survives that
++   * intact; sending it a second handshake trigger instead leaves it
++   * unresponsive. When the session and the dark reference are both still
++   * available there is nothing to redo, and the sensor is already in its
++   * wait-for-touch state from the last re-arm.
++   */
++  if (goodix_gm168_tls_handshake_done (&self->tls) && self->background != NULL)
++    {
++      fp_dbg ("reusing the existing session");
++      fpi_image_device_activate_complete (device, NULL);
++      return;
++    }
++
++  self->tls_retry = 0;
++  self->bg_frames_captured = 0;
++  g_clear_pointer (&self->background_sum, g_free);
++  g_clear_pointer (&self->background, g_free);
++
++  goodix_gm168_tls_deinit (&self->tls);
++  if (!load_psk (self))
++    {
++      /* Initialisation will read the sealed key out of the sensor and stop
++       * with instructions. A session cannot be established without a key,
++       * but the context still has to exist for the state machine to run. */
++      fp_dbg ("continuing without a pre-shared key to read the sealed blob");
++    }
++
++  /*
++   * Reset the device so that it drops any session left behind by a previous
++   * process. Without this, a restarted fprintd sends a handshake trigger
++   * while the sensor still holds the old session, and the stale encrypted
++   * records that come back fail the handshake.
++   */
++  usb_device = fpi_device_get_usb_device (FP_DEVICE (device));
++  g_usb_device_release_interface (usb_device, GOODIX_GM168_INTERFACE, 0, NULL);
++  g_usb_device_reset (usb_device, NULL);
++  if (!g_usb_device_claim_interface (usb_device, GOODIX_GM168_INTERFACE, 0,
++                                     &error))
++    {
++      fpi_image_device_activate_complete (device, g_steal_pointer (&error));
++      return;
++    }
++
++  if (!goodix_gm168_tls_init (&self->tls, &error))
++    {
++      fpi_image_device_activate_complete (device, g_steal_pointer (&error));
++      return;
++    }
++
++  ssm_deadline_set (self, GM168_INIT_DEADLINE_MS);
++  ssm = fpi_ssm_new (FP_DEVICE (device), init_run_state, INIT_NUM_STATES);
++  fpi_ssm_start (ssm, init_completed);
++}
++
++static void
++dev_deactivate (FpImageDevice *device)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  self->deactivating = TRUE;
++  self->awaiting_finger = FALSE;
++  self->poll_pending = FALSE;
++
++  /* Drop any frame the quality gate was holding, so that the next
++   * activation cannot submit a stale image. */
++  g_clear_object (&self->best_img);
++  g_clear_object (&self->dual_pending_img);
++  self->best_quality = 0.0f;
++  self->dual_pending_quality = 0.0f;
++  self->dual_in_second = FALSE;
++  self->capture_attempt = 0;
++
++  /* Abort in-flight reads instead of waiting out their timeouts. */
++  if (self->io_cancellable != NULL)
++    g_cancellable_cancel (self->io_cancellable);
++  g_clear_object (&self->io_cancellable);
++
++  /*
++   * The buffers are kept because the next activation reuses them, but they
++   * are emptied so that leftover bytes from this session cannot be decoded
++   * as part of the next capture.
++   */
++  self->img_len = 0;
++  if (self->stitch_buf != NULL)
++    g_byte_array_set_size (self->stitch_buf, 0);
++
++  fpi_image_device_deactivate_complete (device, NULL);
++}
++
++static void
++dev_change_state (FpImageDevice      *device,
++                  FpiImageDeviceState state)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (device);
++
++  switch (state)
++    {
++    case FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON:
++      self->awaiting_finger = TRUE;
++      start_polling (self);
++      break;
++
++    case FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF:
++      /* Re-arming already waited for the finger to be lifted, so this
++       * report is what releases libfprint from the capture state. */
++      self->awaiting_finger = FALSE;
++      fpi_image_device_report_finger_status (device, FALSE);
++      break;
++
++    case FPI_IMAGE_DEVICE_STATE_INACTIVE:
++    case FPI_IMAGE_DEVICE_STATE_ACTIVATING:
++    case FPI_IMAGE_DEVICE_STATE_IDLE:
++    case FPI_IMAGE_DEVICE_STATE_DEACTIVATING:
++    case FPI_IMAGE_DEVICE_STATE_CAPTURE:
++      self->awaiting_finger = FALSE;
++      break;
++
++    default:
++      g_assert_not_reached ();
++    }
++}
++
++static const FpIdEntry id_table[] = {
++  { .vid = 0x27c6, .pid = 0x589a, },
++  { .vid = 0, .pid = 0, },
++};
++
++static void
++fpi_device_goodixgm168_init (FpiDeviceGoodixGm168 *self)
++{
++}
++
++static void
++fpi_device_goodixgm168_finalize (GObject *object)
++{
++  FpiDeviceGoodixGm168 *self = FPI_DEVICE_GOODIXGM168 (object);
++
++  goodix_gm168_tls_deinit (&self->tls);
++
++  g_clear_pointer (&self->stitch_buf, g_byte_array_unref);
++  g_clear_pointer (&self->img_buf, g_free);
++  g_clear_pointer (&self->tls_dec_buf, g_free);
++  g_clear_pointer (&self->background, g_free);
++  g_clear_pointer (&self->background_sum, g_free);
++  g_clear_object (&self->best_img);
++  g_clear_object (&self->dual_pending_img);
++  g_clear_object (&self->io_cancellable);
++
++  G_OBJECT_CLASS (fpi_device_goodixgm168_parent_class)->finalize (object);
++}
++
++static void
++fpi_device_goodixgm168_class_init (FpiDeviceGoodixGm168Class *klass)
++{
++  FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++  FpImageDeviceClass *img_class = FP_IMAGE_DEVICE_CLASS (klass);
++
++  G_OBJECT_CLASS (klass)->finalize = fpi_device_goodixgm168_finalize;
++
++  dev_class->id = "goodixgm168";
++  dev_class->full_name = "Goodix GM168SEC Fingerprint Sensor";
++  dev_class->type = FP_DEVICE_TYPE_USB;
++  dev_class->id_table = id_table;
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++
++  /*
++   * One touch on this 80x64 sensor covers roughly 5x4 mm, against a finger
++   * pad of about 15x12 mm, so a single press captures under a tenth of the
++   * usable area. Sixteen stages give the user enough presses to vary
++   * placement across the pad, which is what keeps the false-reject rate on
++   * off-centre touches down. The image-device default of five leaves NBIS
++   * with too little overlap to work with here.
++   */
++  dev_class->nr_enroll_stages = 16;
++
++  /*
++   * The overheating model assumes an optical sensor that warms up under
++   * sustained use. This one is capacitive, draws very little power, and
++   * does not measurably heat, but the default budget is small enough that a
++   * long enrolment followed by a few verifications trips it and locks the
++   * user out for minutes.
++   */
++  dev_class->temp_hot_seconds = -1;
++
++  img_class->img_open = dev_open;
++  img_class->img_close = dev_close;
++  img_class->activate = dev_activate;
++  img_class->deactivate = dev_deactivate;
++  img_class->change_state = dev_change_state;
++  img_class->img_width = GM168_FRAME_W;
++  img_class->img_height = GM168_FRAME_H;
++}
+diff --git a/libfprint/drivers/goodixgm168/goodix_gm168_proto.c b/libfprint/drivers/goodixgm168/goodix_gm168_proto.c
+new file mode 100644
+index 0000000..cfddb7c
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/goodix_gm168_proto.c
+@@ -0,0 +1,309 @@
++/*
++ * Goodix GM168SEC driver for libfprint - wire protocol
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define FP_COMPONENT "goodixgm168"
++
++#include "drivers_api.h"
++
++#include "goodix_gm168_proto.h"
++
++#include <string.h>
++
++/*
++ * SET_PARAM (0x90): sensor register configuration, sent immediately after the
++ * TLS handshake, as the vendor driver does on every session.
++ *
++ * The payload decodes as 54 writes of a 16-bit little-endian value to 37
++ * distinct even addresses in 0x20..0xd8, several of them written more than
++ * once with different values. Command 0xd6 reads a single register out of the
++ * same space, so this is the bulk-write counterpart, and the sensor delivers
++ * no image data at all until it has been sent.
++ */
++const guint8 goodix_gm168_set_param[] = {
++  0xb0, 0x11, 0x60, 0x71, 0x2c, 0x9d, 0x2c, 0xc9, 0x1c, 0xe5, 0x18, 0xfd, 0x00, 0xfd, 0x00, 0xfd,
++  0x03, 0xba, 0x00, 0x01, 0x80, 0xca, 0x00, 0x04, 0x00, 0x84, 0x00, 0x15, 0xb3, 0x86, 0x00, 0x00,
++  0xc4, 0x88, 0x00, 0x00, 0xba, 0x8a, 0x00, 0x00, 0xb2, 0x8c, 0x00, 0x00, 0xaa, 0x8e, 0x00, 0x00,
++  0xc1, 0x90, 0x00, 0xbb, 0xbb, 0x92, 0x00, 0xb1, 0xb1, 0x94, 0x00, 0x00, 0xa8, 0x96, 0x00, 0x00,
++  0xb6, 0x98, 0x00, 0x00, 0x00, 0x9a, 0x00, 0x00, 0x00, 0xd2, 0x00, 0x00, 0x00, 0xd4, 0x00, 0x00,
++  0x00, 0xd6, 0x00, 0x00, 0x00, 0xd8, 0x00, 0x00, 0x00, 0x50, 0x00, 0x01, 0x05, 0xd0, 0x00, 0x00,
++  0x00, 0x70, 0x00, 0x00, 0x00, 0x72, 0x00, 0x78, 0x56, 0x74, 0x00, 0x34, 0x12, 0x20, 0x00, 0x10,
++  0x40, 0x2a, 0x01, 0x02, 0x04, 0x22, 0x00, 0x01, 0x20, 0x24, 0x00, 0x32, 0x00, 0x80, 0x00, 0x01,
++  0x00, 0x5c, 0x00, 0x80, 0x00, 0x56, 0x00, 0x24, 0x20, 0x58, 0x00, 0x03, 0x02, 0x32, 0x00, 0x0c,
++  0x02, 0x66, 0x00, 0x03, 0x00, 0x7c, 0x00, 0x00, 0x58, 0x82, 0x00, 0x80, 0x15, 0x2a, 0x01, 0x82,
++  0x03, 0x22, 0x00, 0x01, 0x20, 0x24, 0x00, 0x14, 0x00, 0x80, 0x00, 0x01, 0x00, 0x5c, 0x00, 0x00,
++  0x01, 0x56, 0x00, 0x04, 0x20, 0x58, 0x00, 0x03, 0x02, 0x32, 0x00, 0x0c, 0x02, 0x66, 0x00, 0x03,
++  0x00, 0x7c, 0x00, 0x00, 0x58, 0x82, 0x00, 0x80, 0x26, 0x2a, 0x01, 0x08, 0x00, 0x5c, 0x00, 0x80,
++  0x00, 0x54, 0x00, 0x10, 0x01, 0x62, 0x00, 0x04, 0x03, 0x64, 0x00, 0x19, 0x00, 0x66, 0x00, 0x03,
++  0x00, 0x7c, 0x00, 0x01, 0x58, 0x2a, 0x01, 0x08, 0x00, 0x5c, 0x00, 0xd0, 0x00, 0x52, 0x00, 0x08,
++  0x00, 0x54, 0x00, 0x00, 0x01, 0x66, 0x00, 0x03, 0x00, 0x7c, 0x00, 0x01, 0x58, 0x00, 0x43, 0x3e,
++};
++const guint16 goodix_gm168_set_param_len = sizeof (goodix_gm168_set_param);
++
++/* FDT_SETUP (0x32): finger-detect thresholds used in the steady state. */
++const guint8 goodix_gm168_fdt_setup[] = {
++  0x1c, 0x01, 0xa4, 0x00, 0xa6, 0x00, 0xa4, 0x00,
++  0xa5, 0x00, 0x80, 0xb3, 0x80, 0xc5, 0x80, 0xa2,
++  0x80, 0xb5, 0x80, 0xa2, 0x80, 0xb5, 0x00, 0x00,
++  0x00, 0x00, 0xa4, 0x00, 0xa6, 0x00, 0xa4, 0x00,
++  0xa5, 0x00, 0x00
++};
++const guint16 goodix_gm168_fdt_setup_len = sizeof (goodix_gm168_fdt_setup);
++
++/* FDT_REARM (0x34): initial finger-detect thresholds. The vendor driver
++ * adapts these after its dark-background scan; the initial values work for
++ * the re-arm sequence we use. */
++const guint8 goodix_gm168_fdt_rearm[] = {
++  0x0e, 0x01, 0xa4, 0x00, 0xa6, 0x00, 0xa4, 0x00,
++  0xa5, 0x00, 0x80, 0xb2, 0x80, 0xc4, 0x80, 0xa2,
++  0x80, 0xb5, 0x80, 0xa2, 0x80, 0xb5, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00
++};
++const guint16 goodix_gm168_fdt_rearm_len = sizeof (goodix_gm168_fdt_rearm);
++
++/* Scan trigger payload for command 0x20. */
++const guint8 goodix_gm168_capture_payload[] = {
++  0x05, 0x00, 0xa4, 0x00, 0xa6, 0x00, 0xa4, 0x00, 0xa5, 0x00
++};
++const guint16 goodix_gm168_capture_payload_len = sizeof (goodix_gm168_capture_payload);
++
++static guint8
++body_checksum (guint8        cmd,
++               guint16       plen,
++               const guint8 *payload,
++               guint16       payload_len)
++{
++  guint32 sum = cmd + (plen & 0xff) + ((plen >> 8) & 0xff);
++
++  for (guint16 i = 0; i < payload_len; i++)
++    sum += payload[i];
++
++  return (guint8) ((0xaa - sum) & 0xff);
++}
++
++static guint8
++hdr_checksum (guint8  type,
++              guint16 length)
++{
++  return (guint8) ((type + (length & 0xff) + ((length >> 8) & 0xff)) & 0xff);
++}
++
++guint8 *
++goodix_gm168_encode_cmd (guint8        cmd,
++                         const guint8 *payload,
++                         guint16       payload_len,
++                         guint32      *out_len)
++{
++  guint16 plen = payload_len + 1;         /* plen counts the bodysum byte */
++  guint16 inner_len = 3 + payload_len + 1; /* cmd + plen + payload + bodysum */
++  guint8 *buf;
++
++  g_assert (out_len);
++  g_assert (payload != NULL || payload_len == 0);
++
++  *out_len = 4 + inner_len;
++  buf = g_malloc0 (*out_len);
++
++  buf[0] = GOODIX_GM168_PKT_CMD;
++  buf[1] = inner_len & 0xff;
++  buf[2] = (inner_len >> 8) & 0xff;
++  buf[3] = hdr_checksum (buf[0], inner_len);
++
++  buf[4] = cmd;
++  buf[5] = plen & 0xff;
++  buf[6] = (plen >> 8) & 0xff;
++  if (payload && payload_len)
++    memcpy (buf + 7, payload, payload_len);
++  buf[7 + payload_len] = body_checksum (cmd, plen, payload, payload_len);
++
++  return buf;
++}
++
++gboolean
++goodix_gm168_decode_ack (const guint8  *data,
++                         guint32        data_len,
++                         guint8        *echo_cmd,
++                         guint8        *status,
++                         const guint8 **extra,
++                         guint16       *extra_len)
++{
++  if (data_len < 9 || data[0] != GOODIX_GM168_PKT_CMD)
++    return FALSE;
++
++  *echo_cmd = data[GOODIX_GM168_TOUCH_ECHO_OFF];
++  *status = data[GOODIX_GM168_TOUCH_STATUS_OFF];
++
++  if (extra && extra_len)
++    {
++      guint16 inner_len = (guint16) data[1] | ((guint16) data[2] << 8);
++      /* inner_len covers everything after the 4-byte outer header, including
++       * the trailing checksum. Subtract echo + plen + status (4) and the
++       * checksum (1) to get the size of the payload slice at offset 8. */
++      guint16 ex_len = inner_len > 5 ? inner_len - 5 : 0;
++
++      if (ex_len > 0 && (guint32) (8 + ex_len) <= data_len)
++        {
++          *extra = data + 8;
++          *extra_len = ex_len;
++        }
++      else
++        {
++          *extra = NULL;
++          *extra_len = 0;
++        }
++    }
++
++  return TRUE;
++}
++
++gboolean
++goodix_gm168_is_touch_event (const guint8 *data,
++                            guint32       data_len)
++{
++  if (data_len < GOODIX_GM168_TOUCH_PKT_LEN)
++    return FALSE;
++  if (data[0] != GOODIX_GM168_PKT_CMD)
++    return FALSE;
++  if (data[GOODIX_GM168_TOUCH_ECHO_OFF] != GOODIX_GM168_CMD_FDT_SETUP)
++    return FALSE;
++
++  return data[GOODIX_GM168_TOUCH_STATUS_OFF] == GOODIX_GM168_STATUS_TOUCH;
++}
++
++guint8 *
++goodix_gm168_encode_tls (const guint8 *tls_data,
++                         guint16       tls_len,
++                         guint32      *out_len)
++{
++  guint8 *buf;
++
++  g_assert (out_len);
++  g_assert (tls_data != NULL || tls_len == 0);
++
++  *out_len = 4 + tls_len;
++  buf = g_malloc0 (*out_len);
++
++  buf[0] = GOODIX_GM168_PKT_TLS;
++  buf[1] = tls_len & 0xff;
++  buf[2] = (tls_len >> 8) & 0xff;
++  buf[3] = hdr_checksum (buf[0], tls_len);
++  if (tls_len)
++    memcpy (buf + 4, tls_data, tls_len);
++
++  return buf;
++}
++
++const guint8 *
++goodix_gm168_decode_tls (const guint8 *data,
++                         guint32       data_len,
++                         guint16      *tls_len)
++{
++  if (data_len < 4 || data[0] != GOODIX_GM168_PKT_TLS)
++    return NULL;
++
++  *tls_len = (guint16) data[1] | ((guint16) data[2] << 8);
++  if ((guint32) (4 + *tls_len) > data_len)
++    return NULL;
++
++  return data + 4;
++}
++
++/*
++ * B2 packets carry a variable-length sub-header between the outer header and
++ * the TLS record. Rather than hardcoding its size, locate the start of the
++ * TLS application-data record (17 03 03) within the first 32 bytes.
++ */
++const guint8 *
++goodix_gm168_decode_img (const guint8 *data,
++                         guint32       data_len,
++                         guint16      *tls_len)
++{
++  guint16 inner_len;
++  guint32 search_limit;
++  guint32 sub_hdr_len = 0;
++  gboolean found = FALSE;
++
++  if (data_len < 4 || data[0] != GOODIX_GM168_PKT_IMG)
++    return NULL;
++
++  inner_len = (guint16) data[1] | ((guint16) data[2] << 8);
++  if ((guint32) (4 + inner_len) > data_len)
++    return NULL;
++
++  search_limit = MIN (inner_len, 32u);
++  for (guint32 i = 0; i + 3 <= search_limit; i++)
++    {
++      if (data[4 + i] == 0x17 && data[4 + i + 1] == 0x03 && data[4 + i + 2] == 0x03)
++        {
++          sub_hdr_len = i;
++          found = TRUE;
++          break;
++        }
++    }
++
++  if (!found)
++    {
++      fp_dbg ("no TLS record header in B2 sub-header, dropping packet");
++      return NULL;
++    }
++
++  *tls_len = inner_len - sub_hdr_len;
++
++  return data + 4 + sub_hdr_len;
++}
++
++gboolean
++goodix_gm168_decode_frame (const guint8 *in,
++                           gsize         in_len,
++                           guint16      *out)
++{
++  guint8 compact[GOODIX_GM168_WIRE_ROWS * GOODIX_GM168_WIRE_ROW_DATA];
++  int k = 0;
++
++  if (in_len < (gsize) (GOODIX_GM168_WIRE_ROWS * GOODIX_GM168_WIRE_ROW_STRIDE))
++    return FALSE;
++
++  for (int row = 0; row < GOODIX_GM168_WIRE_ROWS; row++)
++    {
++      memcpy (compact + row * GOODIX_GM168_WIRE_ROW_DATA,
++              in + row * GOODIX_GM168_WIRE_ROW_STRIDE,
++              GOODIX_GM168_WIRE_ROW_DATA);
++    }
++
++  for (gsize i = 0; i < sizeof (compact); i += 6)
++    {
++      guint8 b0 = compact[i + 0], b1 = compact[i + 1], b2 = compact[i + 2];
++      guint8 b3 = compact[i + 3], b4 = compact[i + 4], b5 = compact[i + 5];
++      guint16 pixels[4] = {
++        ((b0 & 0x0f) << 8) | b1,
++        (b3 << 4) | (b0 >> 4),
++        ((b5 & 0x0f) << 8) | b2,
++        (b4 << 4) | (b5 >> 4),
++      };
++
++      for (int j = 0; j < 4; j++)
++        {
++          out[((k + j) % GOODIX_GM168_IMG_HEIGHT) * GOODIX_GM168_IMG_WIDTH +
++              ((k + j) / GOODIX_GM168_IMG_HEIGHT)] = pixels[j];
++        }
++      k += 4;
++    }
++
++  return TRUE;
++}
+diff --git a/libfprint/drivers/goodixgm168/goodix_gm168_proto.h b/libfprint/drivers/goodixgm168/goodix_gm168_proto.h
+new file mode 100644
+index 0000000..ba5ea41
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/goodix_gm168_proto.h
+@@ -0,0 +1,199 @@
++/*
++ * Goodix GM168SEC driver for libfprint - wire protocol
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <glib.h>
++
++/* USB endpoints and interface. The GM168SEC exposes a single vendor
++ * interface with one bulk OUT and one bulk IN endpoint. Note that IN is
++ * 0x83, unlike the 0x82 used by the older Goodix 55b4 family. */
++#define GOODIX_GM168_INTERFACE      0
++#define GOODIX_GM168_EP_OUT         0x01
++#define GOODIX_GM168_EP_IN          0x83
++
++/* One image packet is ~10642 bytes on the wire; a 16 KiB read buffer covers
++ * it in a single bulk transfer. g_usb returns as many bytes as arrived, so
++ * over-sizing the request costs nothing. */
++#define GOODIX_GM168_EP_IN_SIZE     (16 * 1024)
++
++/* Outer packet types. */
++#define GOODIX_GM168_PKT_CMD        0xa0    /* command / ACK           */
++#define GOODIX_GM168_PKT_TLS        0xb0    /* TLS handshake record    */
++#define GOODIX_GM168_PKT_IMG        0xb2    /* TLS application record  */
++
++/* Commands. */
++#define GOODIX_GM168_CMD_WAKEUP     0x11
++/*
++ * 0x20 is dual-purpose; the MCU distinguishes by payload length:
++ *   no payload  -> firmware version query
++ *   10 bytes    -> image scan trigger
++ */
++#define GOODIX_GM168_CMD_VERSION        0x20
++#define GOODIX_GM168_CMD_SCAN_TRIGGER   GOODIX_GM168_CMD_VERSION
++#define GOODIX_GM168_CMD_SESSION_INIT   0x60  /* reset / init session      */
++#define GOODIX_GM168_CMD_SET_PARAM      0x90  /* write sensor registers    */
++#define GOODIX_GM168_CMD_IRQ_ARM        0xae  /* arm interrupt             */
++#define GOODIX_GM168_CMD_FDT_SETUP      0x32  /* finger detection params   */
++#define GOODIX_GM168_CMD_FDT_REARM      0x34  /* re-arm FDT after capture  */
++#define GOODIX_GM168_CMD_TLS_START      0xd0  /* make MCU start handshake  */
++#define GOODIX_GM168_CMD_READ_REG       0xd6  /* read one MCU register     */
++#define GOODIX_GM168_CMD_SPEC_DATA      0xe4  /* MCU spec-data read        */
++
++/*
++ * Deliberately not defined, and not sent by this driver:
++ *
++ *   0xc4  believed to delete an on-sensor fingerprint template
++ *
++ * It was replayed from a capture of the vendor driver rather than reverse
++ * engineered, so its effect is unknown, and on this match-on-chip part it
++ * would plausibly destroy the enrolment the vendor's stack keeps. Testing
++ * against the sensor confirmed it is not needed: a full frame is captured
++ * without it ever being sent. See README.md.
++ */
++
++/* Status codes carried in an ACK. */
++#define GOODIX_GM168_STATUS_OK          0x00
++#define GOODIX_GM168_STATUS_TOUCH       0x02  /* finger present, in FDT echo */
++#define GOODIX_GM168_STATUS_BAD_CMD     0xff
++
++/*
++ * Finger-detect notification: a 24-byte A0 packet with echo_cmd 0x32 and
++ * status 0x02, e.g.
++ *   a0 14 00 b4 32 11 00 02 00 3f 00 b9 ...
++ */
++#define GOODIX_GM168_TOUCH_PKT_LEN      24
++#define GOODIX_GM168_TOUCH_ECHO_OFF     4
++#define GOODIX_GM168_TOUCH_STATUS_OFF   7
++
++/*
++ * The device-unique TLS pre-shared key is sealed in MCU NVRAM under Windows
++ * DPAPI and read back with command 0xe4 using this TLV tag. The blob is 324
++ * bytes and is fetched in chunks of at most 256 bytes. See the driver README
++ * for the provisioning workflow.
++ */
++#define GOODIX_GM168_SEALED_PSK_TAG     0xbb010002u
++#define GOODIX_GM168_SEALED_PSK_LEN     324
++#define GOODIX_GM168_SEALED_PSK_CHUNK   0x100
++
++/*
++ * Wire layout of one frame of image data as it appears in the TLS plaintext:
++ * 80 rows of 132 bytes, followed by a 4-byte trailer that carries no pixel
++ * data. Only the first 96 bytes of each row are used; the remaining 36 are
++ * zero padding. Those 80x96 bytes hold 80x64 12-bit pixels, which the
++ * decoder unpacks and transposes into a 64x80 image.
++ */
++#define GOODIX_GM168_FRAME_SIZE         10564
++#define GOODIX_GM168_WIRE_ROWS          80
++#define GOODIX_GM168_WIRE_ROW_STRIDE    132
++#define GOODIX_GM168_WIRE_ROW_DATA      96
++#define GOODIX_GM168_IMG_WIDTH          80
++#define GOODIX_GM168_IMG_HEIGHT         64
++#define GOODIX_GM168_IMG_PIXELS         (GOODIX_GM168_IMG_WIDTH * \
++                                         GOODIX_GM168_IMG_HEIGHT)
++
++/* Length of the TLS-PSK pre-shared key, in bytes. */
++#define GOODIX_GM168_PSK_LEN            32
++
++/* TLS-PSK parameters. The firmware only offers this one suite, and it is
++ * CBC rather than the GCM used by other Goodix devices. */
++#define GOODIX_GM168_TLS_CIPHER         "PSK-AES128-CBC-SHA256"
++#define GOODIX_GM168_TLS_PSK_IDENTITY   "Client_identity"
++
++/* Sensor configuration payloads. */
++extern const guint8 goodix_gm168_set_param[];
++extern const guint16 goodix_gm168_set_param_len;
++extern const guint8 goodix_gm168_fdt_setup[];
++extern const guint16 goodix_gm168_fdt_setup_len;
++extern const guint8 goodix_gm168_fdt_rearm[];
++extern const guint16 goodix_gm168_fdt_rearm_len;
++extern const guint8 goodix_gm168_capture_payload[];
++extern const guint16 goodix_gm168_capture_payload_len;
++
++/*
++ * Build an A0 command packet. Returns a newly allocated buffer that the
++ * caller owns, and stores its length in @out_len.
++ *
++ *   [a0][len_lo][len_hi][hdrsum] [cmd][plen_lo][plen_hi][payload...][bodysum]
++ *
++ * hdrsum  = (0xa0 + len_lo + len_hi) & 0xff
++ * bodysum = (0xaa - (cmd + plen_lo + plen_hi + sum(payload))) & 0xff
++ * plen    = payload_len + 1, i.e. it counts the trailing bodysum byte
++ */
++guint8 *goodix_gm168_encode_cmd (guint8        cmd,
++                                 const guint8 *payload,
++                                 guint16       payload_len,
++                                 guint32      *out_len);
++
++/*
++ * Parse an A0 ACK from the MCU.
++ *
++ *   [a0][len_lo][len_hi][hdrsum] [echo][plen_lo][plen_hi][status][extra...][bodysum]
++ *
++ * On success @extra points into @data (not a copy) and @extra_len holds the
++ * number of payload bytes between the status byte and the trailing checksum.
++ */
++gboolean goodix_gm168_decode_ack (const guint8 *data,
++                                  guint32       data_len,
++                                  guint8       *echo_cmd,
++                                  guint8       *status,
++                                  const guint8 **extra,
++                                  guint16      *extra_len);
++
++/* TRUE if @data is a finger-detect notification. */
++gboolean goodix_gm168_is_touch_event (const guint8 *data,
++                                      guint32       data_len);
++
++/* Wrap raw TLS bytes in a B0 packet. Caller owns the result. */
++guint8 *goodix_gm168_encode_tls (const guint8 *tls_data,
++                                 guint16       tls_len,
++                                 guint32      *out_len);
++
++/* Strip the B0 header. Returns a pointer into @data, or NULL if malformed. */
++const guint8 *goodix_gm168_decode_tls (const guint8 *data,
++                                       guint32       data_len,
++                                       guint16      *tls_len);
++
++/*
++ * Strip the B2 header and its variable-length sub-header. Returns a pointer
++ * to the first TLS record byte inside @data, or NULL if malformed.
++ */
++const guint8 *goodix_gm168_decode_img (const guint8 *data,
++                                       guint32       data_len,
++                                       guint16      *tls_len);
++
++/*
++ * Unpack one frame of TLS plaintext into a 64x80 row-major image of
++ * GOODIX_GM168_IMG_PIXELS 12-bit values.
++ *
++ * Each group of 6 packed bytes b0..b5 holds 4 pixels:
++ *
++ *   p0 = (b0 & 0x0f) << 8 | b1
++ *   p1 =  b3         << 4 | b0 >> 4
++ *   p2 = (b5 & 0x0f) << 8 | b2
++ *   p3 =  b4         << 4 | b5 >> 4
++ *
++ * Logical pixel k is stored at out[(k % 64) * 80 + k / 64], which folds in
++ * the 80x64 to 64x80 transpose that the vendor stack performs separately.
++ *
++ * Returns FALSE if @in_len is too short to hold a whole frame.
++ */
++gboolean goodix_gm168_decode_frame (const guint8 *in,
++                                    gsize         in_len,
++                                    guint16      *out);
+diff --git a/libfprint/drivers/goodixgm168/goodix_gm168_tls.c b/libfprint/drivers/goodixgm168/goodix_gm168_tls.c
+new file mode 100644
+index 0000000..ee16b2b
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/goodix_gm168_tls.c
+@@ -0,0 +1,386 @@
++/*
++ * Goodix GM168SEC driver for libfprint - TLS-PSK session
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define FP_COMPONENT "goodixgm168"
++
++#include "drivers_api.h"
++
++#include "goodix_gm168_tls.h"
++
++#include <openssl/err.h>
++#include <string.h>
++
++/* Index used to reach the GoodixGm168Tls instance from the PSK callback. */
++static int
++tls_ex_data_index (void)
++{
++  static gsize initialised = 0;
++  static int index = -1;
++
++  if (g_once_init_enter (&initialised))
++    {
++      index = SSL_get_ex_new_index (0, NULL, NULL, NULL, NULL);
++      g_once_init_leave (&initialised, 1);
++    }
++
++  return index;
++}
++
++/*
++ * Drain the whole OpenSSL error queue into a single GError. PSK and cipher
++ * mismatches typically surface as a stack of errors where only the last
++ * entry names the root cause, so reporting just the first one hides it.
++ */
++static GError *
++error_from_ssl (const char *context)
++{
++  g_autoptr(GString) msg = g_string_new (NULL);
++  unsigned long code;
++  int count = 0;
++
++  while ((code = ERR_get_error ()) != 0)
++    {
++      char buf[256];
++
++      ERR_error_string_n (code, buf, sizeof (buf));
++      if (count > 0)
++        g_string_append (msg, " | ");
++      g_string_append (msg, buf);
++      count++;
++    }
++
++  if (count == 0)
++    g_string_assign (msg, "unknown TLS error, OpenSSL queue was empty");
++
++  return fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "%s: %s",
++                                   context, msg->str);
++}
++
++static unsigned int
++psk_server_cb (SSL           *ssl,
++               const char    *identity,
++               unsigned char *psk,
++               unsigned int   max_psk_len)
++{
++  GoodixGm168Tls *tls = SSL_get_ex_data (ssl, tls_ex_data_index ());
++
++  /* The MCU always presents GOODIX_GM168_TLS_PSK_IDENTITY. Log a mismatch
++   * but still answer: the handshake will fail on the Finished check if the
++   * key really is wrong, which is a clearer diagnostic. */
++  if (identity && g_strcmp0 (identity, GOODIX_GM168_TLS_PSK_IDENTITY) != 0)
++    fp_dbg ("unexpected PSK identity '%s'", identity);
++
++  if (tls == NULL || !tls->psk_valid)
++    {
++      fp_warn ("PSK requested but none is provisioned");
++      return 0;
++    }
++
++  if (max_psk_len < sizeof (tls->psk))
++    {
++      fp_warn ("PSK buffer too small: %u < %zu", max_psk_len, sizeof (tls->psk));
++      return 0;
++    }
++
++  memcpy (psk, tls->psk, sizeof (tls->psk));
++
++  return (unsigned int) sizeof (tls->psk);
++}
++
++static SSL_CTX *
++create_ctx (void)
++{
++  SSL_CTX *ctx = SSL_CTX_new (TLS_server_method ());
++
++  if (ctx == NULL)
++    return NULL;
++
++  /* The firmware speaks TLS 1.2 only. */
++  SSL_CTX_set_min_proto_version (ctx, TLS1_2_VERSION);
++  SSL_CTX_set_max_proto_version (ctx, TLS1_2_VERSION);
++
++  /* OpenSSL 3 rejects PSK-CBC suites at the default security level, but the
++   * sensor offers nothing else. The explicit cipher list below is what
++   * actually constrains the negotiation. */
++  SSL_CTX_set_security_level (ctx, 0);
++
++  /*
++   * The GM168 firmware is a TLS-1.0-era stack retrofitted for TLS 1.2 PSK,
++   * and predates several extensions that OpenSSL 3 enables by default. Each
++   * of these flags corrects a concrete transcript or record-layer mismatch:
++   *
++   * NO_EXTENDED_MASTER_SECRET
++   *   The firmware derives the master secret the RFC 5246 way. With EMS
++   *   negotiated the two sides compute different keys and the first
++   *   Finished fails to verify.
++   *
++   * NO_ENCRYPT_THEN_MAC
++   *   OpenSSL 3 offers RFC 7366 Encrypt-then-MAC for CBC suites; the
++   *   firmware only implements legacy MAC-then-Encrypt. Without this the
++   *   very first record fails with "decryption failed or bad record mac".
++   *
++   * NO_RENEGOTIATION | NO_TICKET
++   *   The sensor's ClientHello carries no extensions block at all, yet
++   *   advertises the RFC 5746 signalling cipher suite. Echoing an empty
++   *   renegotiation_info extension in the ServerHello - which RFC 5746
++   *   would require - is not accounted for in the firmware's transcript
++   *   hash. These two flags together make OpenSSL omit the ServerHello
++   *   extensions block, restoring transcript symmetry.
++   *
++   * LEGACY_SERVER_CONNECT | ALLOW_UNSAFE_LEGACY_RENEGOTIATION
++   *   Accept the firmware's pre-RFC-5746 handshake without demanding
++   *   secure renegotiation support.
++   */
++  SSL_CTX_set_options (ctx,
++                       SSL_OP_NO_EXTENDED_MASTER_SECRET |
++                       SSL_OP_NO_ENCRYPT_THEN_MAC |
++                       SSL_OP_NO_RENEGOTIATION |
++                       SSL_OP_NO_TICKET |
++                       SSL_OP_LEGACY_SERVER_CONNECT |
++                       SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
++
++  if (SSL_CTX_set_cipher_list (ctx, GOODIX_GM168_TLS_CIPHER) != 1)
++    {
++      fp_warn ("cipher suite %s is unavailable", GOODIX_GM168_TLS_CIPHER);
++      SSL_CTX_free (ctx);
++      return NULL;
++    }
++
++  SSL_CTX_set_psk_server_callback (ctx, psk_server_cb);
++
++  return ctx;
++}
++
++void
++goodix_gm168_tls_set_psk (GoodixGm168Tls *tls,
++                          const guint8   *psk,
++                          gsize           psk_len)
++{
++  g_assert (tls);
++  g_assert (psk_len == sizeof (tls->psk));
++
++  memcpy (tls->psk, psk, sizeof (tls->psk));
++  tls->psk_valid = TRUE;
++}
++
++gboolean
++goodix_gm168_tls_has_psk (GoodixGm168Tls *tls)
++{
++  g_assert (tls);
++
++  return tls->psk_valid;
++}
++
++gboolean
++goodix_gm168_tls_init (GoodixGm168Tls *tls,
++                       GError        **error)
++{
++  g_assert (tls);
++  g_assert (tls->ctx == NULL);
++
++  tls->handshake_done = FALSE;
++
++  tls->ctx = create_ctx ();
++  if (tls->ctx == NULL)
++    {
++      g_propagate_error (error, error_from_ssl ("cannot create TLS context"));
++      return FALSE;
++    }
++
++  tls->ssl = SSL_new (tls->ctx);
++  if (tls->ssl == NULL)
++    {
++      g_propagate_error (error, error_from_ssl ("cannot create TLS session"));
++      goodix_gm168_tls_deinit (tls);
++      return FALSE;
++    }
++
++  SSL_set_ex_data (tls->ssl, tls_ex_data_index (), tls);
++
++  tls->rbio = BIO_new (BIO_s_mem ());
++  tls->wbio = BIO_new (BIO_s_mem ());
++  if (tls->rbio == NULL || tls->wbio == NULL)
++    {
++      g_propagate_error (error, error_from_ssl ("cannot create TLS memory BIOs"));
++      goodix_gm168_tls_deinit (tls);
++      return FALSE;
++    }
++
++  /* Without this, an exhausted read BIO reports EOF rather than "retry
++   * later", and OpenSSL tears the connection down between USB reads. */
++  BIO_set_mem_eof_return (tls->rbio, -1);
++  BIO_set_mem_eof_return (tls->wbio, -1);
++
++  /* SSL_set_bio takes ownership of both BIOs. */
++  SSL_set_bio (tls->ssl, tls->rbio, tls->wbio);
++  SSL_set_accept_state (tls->ssl);
++
++  return TRUE;
++}
++
++void
++goodix_gm168_tls_deinit (GoodixGm168Tls *tls)
++{
++  if (tls == NULL)
++    return;
++
++  /* SSL_free also frees the BIOs handed to SSL_set_bio, so only free them
++   * directly if they were never attached. */
++  if (tls->ssl != NULL)
++    {
++      SSL_free (tls->ssl);
++    }
++  else
++    {
++      if (tls->rbio != NULL)
++        BIO_free (tls->rbio);
++      if (tls->wbio != NULL)
++        BIO_free (tls->wbio);
++    }
++  tls->ssl = NULL;
++  tls->rbio = NULL;
++  tls->wbio = NULL;
++
++  if (tls->ctx != NULL)
++    {
++      SSL_CTX_free (tls->ctx);
++      tls->ctx = NULL;
++    }
++
++  tls->handshake_done = FALSE;
++}
++
++gboolean
++goodix_gm168_tls_handshake_done (GoodixGm168Tls *tls)
++{
++  g_assert (tls);
++
++  return tls->handshake_done;
++}
++
++gboolean
++goodix_gm168_tls_feed (GoodixGm168Tls *tls,
++                       const guint8   *data,
++                       guint32         length,
++                       GError        **error)
++{
++  int ret;
++
++  g_assert (tls);
++  g_assert (tls->ssl);
++
++  if (length > 0 && BIO_write (tls->rbio, data, (int) length) <= 0)
++    {
++      g_propagate_error (error, error_from_ssl ("cannot buffer TLS input"));
++      return FALSE;
++    }
++
++  if (tls->handshake_done)
++    return TRUE;
++
++  ret = SSL_accept (tls->ssl);
++  if (ret == 1)
++    {
++      tls->handshake_done = TRUE;
++      fp_dbg ("TLS handshake complete, cipher %s",
++              SSL_get_cipher_name (tls->ssl));
++      return TRUE;
++    }
++
++  switch (SSL_get_error (tls->ssl, ret))
++    {
++    case SSL_ERROR_WANT_READ:
++    case SSL_ERROR_WANT_WRITE:
++      /* Normal: more round trips are needed. Any bytes OpenSSL produced are
++       * waiting on the write BIO for the caller to send. */
++      return TRUE;
++
++    default:
++      g_propagate_error (error, error_from_ssl ("TLS handshake failed"));
++      return FALSE;
++    }
++}
++
++gsize
++goodix_gm168_tls_pull (GoodixGm168Tls *tls,
++                       guint8         *buf,
++                       gsize           size)
++{
++  int ret;
++
++  g_assert (tls);
++  g_assert (tls->wbio);
++  g_assert (size <= G_MAXINT);
++
++  ret = BIO_read (tls->wbio, buf, (int) size);
++
++  return ret > 0 ? (gsize) ret : 0;
++}
++
++gssize
++goodix_gm168_tls_recv (GoodixGm168Tls *tls,
++                       guint8         *buf,
++                       gsize           size,
++                       GError        **error)
++{
++  int ret;
++
++  g_assert (tls);
++  g_assert (tls->ssl);
++  g_assert (size <= G_MAXINT);
++
++  ret = SSL_read (tls->ssl, buf, (int) size);
++  if (ret > 0)
++    return ret;
++
++  switch (SSL_get_error (tls->ssl, ret))
++    {
++    case SSL_ERROR_WANT_READ:
++    case SSL_ERROR_WANT_WRITE:
++      /* The record is incomplete; the caller will read more from USB. */
++      return 0;
++
++    case SSL_ERROR_ZERO_RETURN:
++      fp_dbg ("MCU closed the TLS session");
++      return 0;
++
++    default:
++      g_propagate_error (error, error_from_ssl ("TLS read failed"));
++      return -1;
++    }
++}
++
++gboolean
++goodix_gm168_tls_send (GoodixGm168Tls *tls,
++                       const guint8   *data,
++                       gsize           length,
++                       GError        **error)
++{
++  g_assert (tls);
++  g_assert (tls->ssl);
++  g_assert (length <= G_MAXINT);
++
++  if (SSL_write (tls->ssl, data, (int) length) != (int) length)
++    {
++      g_propagate_error (error, error_from_ssl ("TLS write failed"));
++      return FALSE;
++    }
++
++  return TRUE;
++}
+diff --git a/libfprint/drivers/goodixgm168/goodix_gm168_tls.h b/libfprint/drivers/goodixgm168/goodix_gm168_tls.h
+new file mode 100644
+index 0000000..10113fb
+--- /dev/null
++++ b/libfprint/drivers/goodixgm168/goodix_gm168_tls.h
+@@ -0,0 +1,104 @@
++/*
++ * Goodix GM168SEC driver for libfprint - TLS-PSK session
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <glib.h>
++#include <openssl/ssl.h>
++
++#include "goodix_gm168_proto.h"
++
++/*
++ * The sensor is the TLS *client*; we act as the server. There is no socket
++ * involved: OpenSSL is driven through a pair of memory BIOs, so every
++ * operation is non-blocking and runs on the GLib main loop alongside the
++ * rest of the driver.
++ *
++ *   rbio: bytes arriving from the MCU are written here, OpenSSL reads them
++ *   wbio: OpenSSL writes here, the driver reads and sends them to the MCU
++ */
++typedef struct
++{
++  SSL_CTX *ctx;
++  SSL     *ssl;
++  BIO     *rbio;
++  BIO     *wbio;
++
++  guint8   psk[GOODIX_GM168_PSK_LEN];
++  gboolean psk_valid;
++  gboolean handshake_done;
++} GoodixGm168Tls;
++
++/* Install the device-unique pre-shared key. Must be called before
++ * goodix_gm168_tls_init(). */
++void goodix_gm168_tls_set_psk (GoodixGm168Tls *tls,
++                               const guint8   *psk,
++                               gsize           psk_len);
++
++/* TRUE once a PSK has been installed. */
++gboolean goodix_gm168_tls_has_psk (GoodixGm168Tls *tls);
++
++/* Create the SSL context and put it into server-accept state. */
++gboolean goodix_gm168_tls_init (GoodixGm168Tls *tls,
++                                GError        **error);
++
++/* Release all OpenSSL state. Safe to call on an uninitialised struct and
++ * safe to call more than once. */
++void goodix_gm168_tls_deinit (GoodixGm168Tls *tls);
++
++/* TRUE once the handshake has completed successfully. */
++gboolean goodix_gm168_tls_handshake_done (GoodixGm168Tls *tls);
++
++/*
++ * Hand raw bytes from the MCU to OpenSSL, then advance the handshake if it
++ * is still in progress. Returns FALSE and sets @error only on a fatal TLS
++ * failure; needing more input is a normal, successful outcome.
++ */
++gboolean goodix_gm168_tls_feed (GoodixGm168Tls *tls,
++                                const guint8   *data,
++                                guint32         length,
++                                GError        **error);
++
++/*
++ * Collect bytes that OpenSSL wants to transmit. Returns the number of bytes
++ * written to @buf, or 0 when there is nothing pending.
++ */
++gsize goodix_gm168_tls_pull (GoodixGm168Tls *tls,
++                             guint8         *buf,
++                             gsize           size);
++
++/*
++ * Read decrypted application data. Returns the number of plaintext bytes
++ * produced, 0 when OpenSSL needs more input, or -1 on error (with @error
++ * set).
++ */
++gssize goodix_gm168_tls_recv (GoodixGm168Tls *tls,
++                              guint8         *buf,
++                              gsize           size,
++                              GError        **error);
++
++/*
++ * Encrypt application data. The resulting records are queued on the write
++ * BIO; the caller is responsible for draining them with
++ * goodix_gm168_tls_pull() and sending them to the MCU.
++ */
++gboolean goodix_gm168_tls_send (GoodixGm168Tls *tls,
++                                const guint8   *data,
++                                gsize           length,
++                                GError        **error);
+diff --git a/libfprint/fprint-list-udev-hwdb.c b/libfprint/fprint-list-udev-hwdb.c
+index 539f3e6..a6f4e3e 100644
+--- a/libfprint/fprint-list-udev-hwdb.c
++++ b/libfprint/fprint-list-udev-hwdb.c
+@@ -182,7 +182,6 @@ static const FpIdEntry allowlist_id_table[] = {
+   { .vid = 0x27c6, .pid = 0x55b4 },
+   { .vid = 0x27c6, .pid = 0x5740 },
+   { .vid = 0x27c6, .pid = 0x581a },
+-  { .vid = 0x27c6, .pid = 0x589a },
+   { .vid = 0x27c6, .pid = 0x5e0a },
+   { .vid = 0x27c6, .pid = 0x5f10 },
+   { .vid = 0x27c6, .pid = 0x5f91 },
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index f11533c..e837e56 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -130,6 +130,11 @@ driver_sources = {
+         'drivers/synaptics/synaptics.c',
+         'drivers/synaptics/bmkt_message.c',
+     ),
++    'goodixgm168' : files(
++        'drivers/goodixgm168/goodix_gm168.c',
++        'drivers/goodixgm168/goodix_gm168_proto.c',
++        'drivers/goodixgm168/goodix_gm168_tls.c',
++    ),
+     'goodixmoc' : files(
+         'drivers/goodixmoc/goodix.c',
+         'drivers/goodixmoc/goodix_proto.c',
+diff --git a/meson.build b/meson.build
+index ab09dc1..e406702 100644
+--- a/meson.build
++++ b/meson.build
+@@ -140,6 +140,7 @@ drivers_info = {
+     'upektc': {},
+     'upeksonly': {},
+     'upekts': {},
++    'goodixgm168': { 'helper': ['openssl'] },
+     'goodixmoc': {},
+     'nb1010': {},
+     'fpcmoc': {},
+diff --git a/tests/meson.build b/tests/meson.build
+index aad0675..4e428f5 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -321,8 +321,20 @@ if 'virtual_image' in drivers
+     ]
+ endif
+ 
++if 'goodixgm168' in drivers
++    unit_tests += ['goodixgm168-proto']
++endif
++
+ unit_tests_deps = { 'fpi-assembling' : [cairo_dep] }
+ 
++# Tests that additionally compile a driver's protocol code, which is not
++# exported from the shared library.
++unit_tests_extra_sources = {
++    'goodixgm168-proto': files(
++        '..' / 'libfprint' / 'drivers' / 'goodixgm168' / 'goodix_gm168_proto.c',
++    ),
++}
++
+ foreach test_name: unit_tests
+     if unit_tests_deps.has_key(test_name)
+         missing_deps = false
+@@ -350,7 +362,7 @@ foreach test_name: unit_tests
+ 
+     basename = 'test-' + test_name
+     test_exe = executable(basename,
+-        sources: basename + '.c',
++        sources: [basename + '.c'] + unit_tests_extra_sources.get(test_name, []),
+         dependencies: [ libfprint_private_dep ] + extra_deps,
+         c_args: common_cflags,
+         link_whole: test_utils,
+diff --git a/tests/test-goodixgm168-proto.c b/tests/test-goodixgm168-proto.c
+new file mode 100644
+index 0000000..426245d
+--- /dev/null
++++ b/tests/test-goodixgm168-proto.c
+@@ -0,0 +1,462 @@
++/*
++ * Unit tests for the Goodix GM168SEC wire protocol
++ * Copyright (C) 2026 Goodix GM168 Linux driver contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/*
++ * These tests exercise packet framing, checksums and image unpacking. They
++ * need no hardware; the driver's device handling is covered separately and
++ * does require the sensor, because the TLS session it depends on cannot be
++ * replayed from a recording.
++ */
++
++#include "drivers/goodixgm168/goodix_gm168_proto.h"
++
++#include <string.h>
++
++/*
++ * A real finger-detect notification, captured from the sensor. Serves as the
++ * reference for the outer header checksum (0xa0 + 0x14 + 0x00 = 0xb4), for
++ * the echo and status offsets, and for touch recognition.
++ */
++static const guint8 touch_packet[] = {
++  0xa0, 0x14, 0x00, 0xb4, 0x32, 0x11, 0x00, 0x02,
++  0x00, 0x3f, 0x00, 0xb9, 0x00, 0xc0, 0x00, 0x91,
++  0x00, 0x9d, 0x00, 0x86, 0x00, 0xb7, 0x00, 0x42
++};
++
++static void
++test_encode_cmd_no_payload (void)
++{
++  g_autofree guint8 *pkt = NULL;
++  guint32 len = 0;
++
++  pkt = goodix_gm168_encode_cmd (GOODIX_GM168_CMD_VERSION, NULL, 0, &len);
++
++  /* Outer header plus command, payload length and body checksum. */
++  g_assert_cmpuint (len, ==, 8);
++  g_assert_cmpuint (pkt[0], ==, GOODIX_GM168_PKT_CMD);
++  /* Inner length counts cmd, the two length bytes and the checksum. */
++  g_assert_cmpuint (pkt[1], ==, 4);
++  g_assert_cmpuint (pkt[2], ==, 0);
++  g_assert_cmpuint (pkt[3], ==, (guint8) (0xa0 + 4));
++  g_assert_cmpuint (pkt[4], ==, GOODIX_GM168_CMD_VERSION);
++  /* Payload length is one, accounting for the checksum byte. */
++  g_assert_cmpuint (pkt[5], ==, 1);
++  g_assert_cmpuint (pkt[6], ==, 0);
++  g_assert_cmpuint (pkt[7], ==,
++                    (guint8) (0xaa - (GOODIX_GM168_CMD_VERSION + 1)));
++}
++
++static void
++test_encode_cmd_with_payload (void)
++{
++  const guint8 payload[] = { 0x01, 0x02, 0x03 };
++  g_autofree guint8 *pkt = NULL;
++  guint32 len = 0;
++  guint32 sum;
++
++  pkt = goodix_gm168_encode_cmd (GOODIX_GM168_CMD_FDT_SETUP, payload,
++                                 sizeof (payload), &len);
++
++  g_assert_cmpuint (len, ==, 4 + 3 + sizeof (payload) + 1);
++  g_assert_cmpuint (pkt[1], ==, 3 + sizeof (payload) + 1);
++  g_assert_cmpuint (pkt[3], ==, (guint8) (0xa0 + pkt[1] + pkt[2]));
++  g_assert_cmpuint (pkt[4], ==, GOODIX_GM168_CMD_FDT_SETUP);
++  g_assert_cmpuint (pkt[5], ==, sizeof (payload) + 1);
++  g_assert_cmpmem (pkt + 7, sizeof (payload), payload, sizeof (payload));
++
++  sum = pkt[4] + pkt[5] + pkt[6];
++  for (gsize i = 0; i < sizeof (payload); i++)
++    sum += payload[i];
++  g_assert_cmpuint (pkt[7 + sizeof (payload)], ==, (guint8) (0xaa - sum));
++}
++
++/* The header checksum the encoder produces must match what the sensor
++ * itself sends, using the captured notification as the reference. */
++static void
++test_encode_cmd_header_checksum_matches_device (void)
++{
++  g_autofree guint8 *pkt = NULL;
++  guint32 len = 0;
++  guint8 payload[0x14 - 4] = { 0 };
++
++  pkt = goodix_gm168_encode_cmd (GOODIX_GM168_CMD_FDT_SETUP, payload,
++                                 sizeof (payload), &len);
++
++  g_assert_cmpuint (pkt[1], ==, touch_packet[1]);
++  g_assert_cmpuint (pkt[2], ==, touch_packet[2]);
++  g_assert_cmpuint (pkt[3], ==, touch_packet[3]);
++}
++
++static void
++test_decode_ack_touch_packet (void)
++{
++  const guint8 *extra = NULL;
++  guint16 extra_len = 0;
++  guint8 echo = 0, status = 0;
++
++  g_assert_true (goodix_gm168_decode_ack (touch_packet, sizeof (touch_packet),
++                                          &echo, &status, &extra, &extra_len));
++  g_assert_cmpuint (echo, ==, GOODIX_GM168_CMD_FDT_SETUP);
++  g_assert_cmpuint (status, ==, GOODIX_GM168_STATUS_TOUCH);
++
++  /* Inner length 0x14 less echo, both length bytes, status and the trailing
++   * checksum leaves 15 bytes of payload starting at offset 8. */
++  g_assert_cmpuint (extra_len, ==, 0x14 - 5);
++  g_assert_true (extra == touch_packet + 8);
++}
++
++static void
++test_decode_ack_rejects_malformed (void)
++{
++  guint8 buf[16];
++  const guint8 *extra = NULL;
++  guint16 extra_len = 0;
++  guint8 echo = 0, status = 0;
++
++  /* Too short to hold a header, echo and status. */
++  g_assert_false (goodix_gm168_decode_ack (touch_packet, 8, &echo, &status,
++                                           &extra, &extra_len));
++
++  /* Wrong outer type. */
++  memcpy (buf, touch_packet, sizeof (buf));
++  buf[0] = GOODIX_GM168_PKT_TLS;
++  g_assert_false (goodix_gm168_decode_ack (buf, sizeof (buf), &echo, &status,
++                                           &extra, &extra_len));
++}
++
++/* An ACK whose declared inner length runs past the buffer must report no
++ * payload rather than handing out a slice that reads out of bounds. */
++static void
++test_decode_ack_truncated_payload (void)
++{
++  guint8 buf[12];
++  const guint8 *extra = NULL;
++  guint16 extra_len = 0;
++  guint8 echo = 0, status = 0;
++
++  memcpy (buf, touch_packet, sizeof (buf));
++  g_assert_cmpuint (buf[1], ==, 0x14);
++
++  g_assert_true (goodix_gm168_decode_ack (buf, sizeof (buf), &echo, &status,
++                                          &extra, &extra_len));
++  g_assert_cmpuint (extra_len, ==, 0);
++  g_assert_null (extra);
++}
++
++/* A minimal ACK carrying no payload at all. */
++static void
++test_decode_ack_no_payload (void)
++{
++  const guint8 ack[] = { 0xa0, 0x05, 0x00, 0xa5, 0x60, 0x02, 0x00, 0x00, 0x48 };
++  const guint8 *extra = NULL;
++  guint16 extra_len = 0;
++  guint8 echo = 0, status = 0;
++
++  g_assert_true (goodix_gm168_decode_ack (ack, sizeof (ack), &echo, &status,
++                                          &extra, &extra_len));
++  g_assert_cmpuint (echo, ==, GOODIX_GM168_CMD_SESSION_INIT);
++  g_assert_cmpuint (status, ==, GOODIX_GM168_STATUS_OK);
++  g_assert_cmpuint (extra_len, ==, 0);
++  g_assert_null (extra);
++}
++
++static void
++test_is_touch_event (void)
++{
++  guint8 buf[sizeof (touch_packet)];
++
++  g_assert_true (goodix_gm168_is_touch_event (touch_packet,
++                                              sizeof (touch_packet)));
++
++  /* Same packet, one byte short of the expected length. */
++  g_assert_false (goodix_gm168_is_touch_event (touch_packet,
++                                               sizeof (touch_packet) - 1));
++
++  /* Right shape, but the finger is not down. */
++  memcpy (buf, touch_packet, sizeof (buf));
++  buf[GOODIX_GM168_TOUCH_STATUS_OFF] = GOODIX_GM168_STATUS_OK;
++  g_assert_false (goodix_gm168_is_touch_event (buf, sizeof (buf)));
++
++  /* Right shape, but it answers a different command. */
++  memcpy (buf, touch_packet, sizeof (buf));
++  buf[GOODIX_GM168_TOUCH_ECHO_OFF] = GOODIX_GM168_CMD_IRQ_ARM;
++  g_assert_false (goodix_gm168_is_touch_event (buf, sizeof (buf)));
++
++  /* Not a command packet at all. */
++  memcpy (buf, touch_packet, sizeof (buf));
++  buf[0] = GOODIX_GM168_PKT_IMG;
++  g_assert_false (goodix_gm168_is_touch_event (buf, sizeof (buf)));
++}
++
++static void
++test_tls_wrapper_round_trip (void)
++{
++  const guint8 record[] = { 0x16, 0x03, 0x03, 0x00, 0x2a, 0xde, 0xad, 0xbe, 0xef };
++  g_autofree guint8 *pkt = NULL;
++  const guint8 *inner;
++  guint32 len = 0;
++  guint16 inner_len = 0;
++
++  pkt = goodix_gm168_encode_tls (record, sizeof (record), &len);
++
++  g_assert_cmpuint (len, ==, 4 + sizeof (record));
++  g_assert_cmpuint (pkt[0], ==, GOODIX_GM168_PKT_TLS);
++  g_assert_cmpuint (pkt[1], ==, sizeof (record));
++  g_assert_cmpuint (pkt[2], ==, 0);
++  g_assert_cmpuint (pkt[3], ==, (guint8) (0xb0 + sizeof (record)));
++
++  inner = goodix_gm168_decode_tls (pkt, len, &inner_len);
++  g_assert_nonnull (inner);
++  g_assert_cmpuint (inner_len, ==, sizeof (record));
++  g_assert_cmpmem (inner, inner_len, record, sizeof (record));
++}
++
++static void
++test_decode_tls_rejects_malformed (void)
++{
++  const guint8 record[] = { 0x16, 0x03, 0x03, 0x00, 0x00 };
++  g_autofree guint8 *pkt = NULL;
++  guint32 len = 0;
++  guint16 inner_len = 0;
++
++  pkt = goodix_gm168_encode_tls (record, sizeof (record), &len);
++
++  /* Shorter than the outer header. */
++  g_assert_null (goodix_gm168_decode_tls (pkt, 3, &inner_len));
++
++  /* Wrong outer type. */
++  pkt[0] = GOODIX_GM168_PKT_CMD;
++  g_assert_null (goodix_gm168_decode_tls (pkt, len, &inner_len));
++  pkt[0] = GOODIX_GM168_PKT_TLS;
++
++  /* Declared length runs past the end of the buffer. */
++  g_assert_null (goodix_gm168_decode_tls (pkt, len - 1, &inner_len));
++}
++
++/* Image packets prepend a sub-header of unpredictable size, so the decoder
++ * locates the TLS record rather than assuming a fixed offset. */
++static void
++test_decode_img_finds_record (void)
++{
++  guint8 pkt[64] = { 0 };
++  const guint8 sub_header[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
++  const guint8 record[] = { 0x17, 0x03, 0x03, 0x00, 0x10, 0x11, 0x22, 0x33 };
++  guint16 inner_len = sizeof (sub_header) + sizeof (record);
++  const guint8 *tls;
++  guint16 tls_len = 0;
++
++  pkt[0] = GOODIX_GM168_PKT_IMG;
++  pkt[1] = inner_len & 0xff;
++  pkt[2] = (inner_len >> 8) & 0xff;
++  pkt[3] = (guint8) (0xb2 + pkt[1] + pkt[2]);
++  memcpy (pkt + 4, sub_header, sizeof (sub_header));
++  memcpy (pkt + 4 + sizeof (sub_header), record, sizeof (record));
++
++  tls = goodix_gm168_decode_img (pkt, 4 + inner_len, &tls_len);
++  g_assert_nonnull (tls);
++  g_assert_cmpuint (tls_len, ==, sizeof (record));
++  g_assert_cmpmem (tls, tls_len, record, sizeof (record));
++}
++
++/* A record header at offset zero, i.e. no sub-header at all. */
++static void
++test_decode_img_without_sub_header (void)
++{
++  guint8 pkt[16] = { 0 };
++  const guint8 record[] = { 0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb };
++  const guint8 *tls;
++  guint16 tls_len = 0;
++
++  pkt[0] = GOODIX_GM168_PKT_IMG;
++  pkt[1] = sizeof (record);
++  memcpy (pkt + 4, record, sizeof (record));
++
++  tls = goodix_gm168_decode_img (pkt, 4 + sizeof (record), &tls_len);
++  g_assert_nonnull (tls);
++  g_assert_true (tls == pkt + 4);
++  g_assert_cmpuint (tls_len, ==, sizeof (record));
++}
++
++static void
++test_decode_img_rejects_malformed (void)
++{
++  guint8 pkt[64] = { 0 };
++  guint16 tls_len = 0;
++
++  pkt[0] = GOODIX_GM168_PKT_IMG;
++  pkt[1] = 40;
++
++  /* No record header anywhere in the searched range. */
++  g_assert_null (goodix_gm168_decode_img (pkt, 44, &tls_len));
++
++  /* Wrong outer type. */
++  pkt[0] = GOODIX_GM168_PKT_TLS;
++  g_assert_null (goodix_gm168_decode_img (pkt, 44, &tls_len));
++
++  /* Declared length runs past the end of the buffer. */
++  pkt[0] = GOODIX_GM168_PKT_IMG;
++  g_assert_null (goodix_gm168_decode_img (pkt, 8, &tls_len));
++
++  /* Shorter than the outer header. */
++  g_assert_null (goodix_gm168_decode_img (pkt, 2, &tls_len));
++}
++
++static void
++test_decode_frame_rejects_short_input (void)
++{
++  g_autofree guint16 *out = g_new0 (guint16, GOODIX_GM168_IMG_PIXELS);
++  g_autofree guint8 *in = g_malloc0 (GOODIX_GM168_FRAME_SIZE);
++
++  g_assert_false (goodix_gm168_decode_frame (in, 0, out));
++  g_assert_false (goodix_gm168_decode_frame (in,
++                                             GOODIX_GM168_WIRE_ROWS *
++                                             GOODIX_GM168_WIRE_ROW_STRIDE - 1,
++                                             out));
++  /* The trailing four bytes carry no pixel data, so a buffer holding just
++   * the rows is enough. */
++  g_assert_true (goodix_gm168_decode_frame (in,
++                                            GOODIX_GM168_WIRE_ROWS *
++                                            GOODIX_GM168_WIRE_ROW_STRIDE,
++                                            out));
++}
++
++/*
++ * Check the 12-bit unpacking against a hand-worked group, and confirm that
++ * the row padding is skipped: a value planted in the padding of the first
++ * row must not appear in the output, whereas the four pixels of the first
++ * group must land in the first column of the first four rows.
++ */
++static void
++test_decode_frame_unpacks_first_group (void)
++{
++  g_autofree guint8 *in = g_malloc0 (GOODIX_GM168_FRAME_SIZE);
++  g_autofree guint16 *out = g_new0 (guint16, GOODIX_GM168_IMG_PIXELS);
++
++  in[0] = 0x51;
++  in[1] = 0x23;
++  in[2] = 0x67;
++  in[3] = 0x89;
++  in[4] = 0xab;
++  in[5] = 0xcd;
++
++  /* Padding inside the first wire row; must be ignored. */
++  in[GOODIX_GM168_WIRE_ROW_DATA] = 0xff;
++  in[GOODIX_GM168_WIRE_ROW_STRIDE - 1] = 0xff;
++
++  g_assert_true (goodix_gm168_decode_frame (in, GOODIX_GM168_FRAME_SIZE, out));
++
++  /* p0 = (0x51 & 0x0f) << 8 | 0x23 */
++  g_assert_cmpuint (out[0 * GOODIX_GM168_IMG_WIDTH], ==, 0x123);
++  /* p1 = 0x89 << 4 | 0x51 >> 4 */
++  g_assert_cmpuint (out[1 * GOODIX_GM168_IMG_WIDTH], ==, 0x895);
++  /* p2 = (0xcd & 0x0f) << 8 | 0x67 */
++  g_assert_cmpuint (out[2 * GOODIX_GM168_IMG_WIDTH], ==, 0xd67);
++  /* p3 = 0xab << 4 | 0xcd >> 4 */
++  g_assert_cmpuint (out[3 * GOODIX_GM168_IMG_WIDTH], ==, 0xabc);
++
++  /* Everything else stays zero, so the padding really was skipped. */
++  for (int i = 4; i < GOODIX_GM168_IMG_HEIGHT; i++)
++    g_assert_cmpuint (out[i * GOODIX_GM168_IMG_WIDTH], ==, 0);
++}
++
++/* Never returns zero, so an untouched output slot stays distinguishable. */
++static guint16
++marker_for_pixel (int k)
++{
++  return (guint16) (k % 4095) + 1;
++}
++
++/*
++ * There are exactly as many logical pixels as output slots, so if every slot
++ * has been written then the fused transpose is a permutation and loses
++ * nothing.
++ */
++static void
++test_decode_frame_transpose_is_a_permutation (void)
++{
++  g_autofree guint8 *in = g_malloc0 (GOODIX_GM168_FRAME_SIZE);
++  g_autofree guint16 *out = g_new0 (guint16, GOODIX_GM168_IMG_PIXELS);
++  int k = 0;
++
++  for (int row = 0; row < GOODIX_GM168_WIRE_ROWS; row++)
++    {
++      guint8 *dest = in + row * GOODIX_GM168_WIRE_ROW_STRIDE;
++
++      for (int group = 0; group < GOODIX_GM168_WIRE_ROW_DATA / 6; group++)
++        {
++          guint16 p0 = marker_for_pixel (k);
++          guint16 p1 = marker_for_pixel (k + 1);
++          guint16 p2 = marker_for_pixel (k + 2);
++          guint16 p3 = marker_for_pixel (k + 3);
++          guint8 *b = dest + group * 6;
++
++          b[0] = ((p1 & 0x0f) << 4) | ((p0 >> 8) & 0x0f);
++          b[1] = p0 & 0xff;
++          b[2] = p2 & 0xff;
++          b[3] = (p1 >> 4) & 0xff;
++          b[4] = (p3 >> 4) & 0xff;
++          b[5] = ((p3 & 0x0f) << 4) | ((p2 >> 8) & 0x0f);
++          k += 4;
++        }
++    }
++  g_assert_cmpint (k, ==, GOODIX_GM168_IMG_PIXELS);
++
++  g_assert_true (goodix_gm168_decode_frame (in, GOODIX_GM168_FRAME_SIZE, out));
++
++  for (int i = 0; i < GOODIX_GM168_IMG_PIXELS; i++)
++    g_assert_cmpuint (out[i], !=, 0);
++}
++
++int
++main (int argc, char *argv[])
++{
++  g_test_init (&argc, &argv, NULL);
++
++  g_test_add_func ("/goodixgm168/encode-cmd/no-payload",
++                   test_encode_cmd_no_payload);
++  g_test_add_func ("/goodixgm168/encode-cmd/with-payload",
++                   test_encode_cmd_with_payload);
++  g_test_add_func ("/goodixgm168/encode-cmd/header-checksum",
++                   test_encode_cmd_header_checksum_matches_device);
++  g_test_add_func ("/goodixgm168/decode-ack/touch-packet",
++                   test_decode_ack_touch_packet);
++  g_test_add_func ("/goodixgm168/decode-ack/malformed",
++                   test_decode_ack_rejects_malformed);
++  g_test_add_func ("/goodixgm168/decode-ack/truncated-payload",
++                   test_decode_ack_truncated_payload);
++  g_test_add_func ("/goodixgm168/decode-ack/no-payload",
++                   test_decode_ack_no_payload);
++  g_test_add_func ("/goodixgm168/touch-event", test_is_touch_event);
++  g_test_add_func ("/goodixgm168/tls/round-trip", test_tls_wrapper_round_trip);
++  g_test_add_func ("/goodixgm168/tls/malformed",
++                   test_decode_tls_rejects_malformed);
++  g_test_add_func ("/goodixgm168/img/finds-record", test_decode_img_finds_record);
++  g_test_add_func ("/goodixgm168/img/no-sub-header",
++                   test_decode_img_without_sub_header);
++  g_test_add_func ("/goodixgm168/img/malformed",
++                   test_decode_img_rejects_malformed);
++  g_test_add_func ("/goodixgm168/frame/short-input",
++                   test_decode_frame_rejects_short_input);
++  g_test_add_func ("/goodixgm168/frame/first-group",
++                   test_decode_frame_unpacks_first_group);
++  g_test_add_func ("/goodixgm168/frame/transpose",
++                   test_decode_frame_transpose_is_a_permutation);
++
++  return g_test_run ();
++}
