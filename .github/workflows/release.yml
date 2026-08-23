@@ -1,0 +1,44 @@
+name: release
+
+# Cut a GitHub Release with the built package attached, on any pushed tag.
+# Tag with the package version, e.g.:  git tag v1.94.100-1 && git push --tags
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the package in an Arch container
+        run: |
+          docker run --rm -v "$PWD":/pkg -w /pkg archlinux:base-devel bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed base-devel git
+            useradd -m builder
+            printf "builder ALL=(ALL) NOPASSWD: ALL\n" > /etc/sudoers.d/builder
+            chown -R builder:builder /pkg
+            sudo -u builder gpg --keyserver keyserver.ubuntu.com \
+              --recv-keys D4C501DA48EB797A081750939449C2F50996635F
+            sudo -u builder makepkg -s --noconfirm
+          '
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.pkg.tar.zst"
+          generate_release_notes: true
+          body: |
+            Prebuilt `libfprint-goodix-gm168sec` for x86_64.
+
+            The attached `.pkg.tar.zst` is a convenience build; the reproducible
+            way to install is `makepkg -si` from a clone (see the README), which
+            builds against the exact libfprint and OpenCV on your system.
+
+            Requires the per-sensor pre-shared key — see the README.

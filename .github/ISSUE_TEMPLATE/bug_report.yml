@@ -1,0 +1,53 @@
+name: Bug report
+description: Something doesn't work (build failure, no device, enrollment/verify problems)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: this is a small (~13 mm²) sensor and recognition is
+        finger- and placement-dependent. If verify is just unreliable, check
+        the README's enrollment and operating-point sections first.
+  - type: input
+    id: device
+    attributes:
+      label: USB device
+      description: Output of `lsusb | grep -i 27c6`
+      placeholder: "Bus 003 Device 004: ID 27c6:589a Shenzhen Goodix ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Build / packaging (makepkg)
+        - Device not detected
+        - Pre-shared key / provisioning
+        - Enrollment
+        - Verify / recognition rate
+        - PAM / login / lock screen
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Driver logs
+      description: |
+        Relevant `journalctl -u fprintd` output. To include per-attempt scores,
+        add `Environment=G_MESSAGES_DEBUG=libfprint-goodixgm168sigfm` to the
+        fprintd drop-in (see the README) and reproduce.
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Package version
+      description: Output of `pacman -Q libfprint-goodix-gm168sec` (and `opencv`)

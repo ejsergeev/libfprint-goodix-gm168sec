@@ -1,5 +1,8 @@
 # libfprint-goodix-gm168sec
 
+[![build](https://github.com/ejsergeev/libfprint-goodix-gm168sec/actions/workflows/build.yml/badge.svg)](https://github.com/ejsergeev/libfprint-goodix-gm168sec/actions/workflows/build.yml)
+[![License: LGPL v2.1](https://img.shields.io/badge/License-LGPL_v2.1-blue.svg)](LICENSE)
+
 A build of [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint)
 with support for the **Goodix GM168SEC** fingerprint reader (USB `27c6:589a`),
 which stock libfprint lists as unsupported.
