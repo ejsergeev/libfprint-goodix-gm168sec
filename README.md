@@ -40,6 +40,16 @@ exported symbols, same installed files, plus the two drivers.
 
 ## Install
 
+### From this repository
+
+Works today, no AUR account needed:
+
+```bash
+git clone https://github.com/ejsergeev/libfprint-goodix-gm168sec.git
+cd libfprint-goodix-gm168sec
+makepkg -si
+```
+
 ### From the AUR
 
 ```bash
