@@ -24,7 +24,7 @@ docker run --rm -v "$PWD":/pkg -w /pkg archlinux:base-devel bash -euo pipefail -
   pacman -Syu --noconfirm --needed base-devel git namcap
   useradd -m builder; printf "builder ALL=(ALL) NOPASSWD: ALL\n" > /etc/sudoers.d/builder
   chown -R builder:builder /pkg
-  sudo -u builder gpg --keyserver keyserver.ubuntu.com --recv-keys D4C501DA48EB797A081750939449C2F50996635F
+  sudo -u builder gpg --import keys/upstream-libfprint.asc
   sudo -u builder makepkg -s --noconfirm            # builds + runs the test suite
   sudo -u builder makepkg --printsrcinfo | diff -u .SRCINFO -   # .SRCINFO must match
 '
