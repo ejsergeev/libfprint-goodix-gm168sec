@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build the package in an Arch container
+      - name: Build the Arch package in an Arch container
         run: |
           docker run --rm -v "$PWD":/pkg -w /pkg archlinux:base-devel bash -euo pipefail -c '
             pacman -Syu --noconfirm --needed base-devel git
@@ -30,16 +30,35 @@ jobs:
             sudo -u builder makepkg -s --noconfirm
           '
 
+      - name: Build the Ubuntu .deb in an Ubuntu 24.04 container
+        run: |
+          docker run --rm -v "$PWD":/pkg -w /pkg -e DEBIAN_FRONTEND=noninteractive \
+            ubuntu:24.04 bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential devscripts debhelper meson ninja-build pkg-config \
+                git ca-certificates \
+                libglib2.0-dev libgusb-dev libgudev-1.0-dev libudev-dev libssl-dev \
+                libpixman-1-dev libopencv-dev libcairo2-dev \
+                libgirepository1.0-dev gobject-introspection python3
+              bash build-deb.sh
+            '
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: "*.pkg.tar.zst"
+          files: |
+            *.pkg.tar.zst
+            *.deb
           generate_release_notes: true
           body: |
-            Prebuilt `libfprint-goodix-gm168sec` for x86_64.
+            Prebuilt `libfprint-goodix-gm168sec` for x86_64:
 
-            The attached `.pkg.tar.zst` is a convenience build; the reproducible
-            way to install is `makepkg -si` from a clone (see the README), which
-            builds against the exact libfprint and OpenCV on your system.
+            * `*.pkg.tar.zst` — Arch Linux package (`pacman -U`).
+            * `*.deb` — Debian/Ubuntu 24.04+ package
+              (`sudo apt-get install ./*.deb`).
 
-            Requires the per-sensor pre-shared key — see the README.
+            Both are convenience builds. The reproducible way is to build from a
+            clone (`makepkg -si` on Arch, `./build-deb.sh` on Ubuntu — see the
+            README), which links against the exact libfprint and OpenCV on your
+            system. Requires the per-sensor pre-shared key — see the README.
