@@ -34,7 +34,7 @@ exported symbols, same installed files, plus the two drivers.
 
 ## Requirements
 
-- Arch Linux (or derivative), `x86_64` — or Debian/Ubuntu 22.04+ via the
+- Arch Linux (or derivative), `x86_64` — or Debian/Ubuntu 24.04+ via the
   `.deb` (see [On Debian / Ubuntu](#on-debian--ubuntu-deb)).
 - The Goodix GM168SEC sensor, USB ID `27c6:589a` (`lsusb | grep 27c6:589a`).
 - **The sensor's 32-byte pre-shared key**, extracted once from the Windows
@@ -87,8 +87,10 @@ requires a newer version than `pkgver`; rebuild this against that version.
 
 ### On Debian / Ubuntu (.deb)
 
-Ubuntu **22.04 or newer** (needs OpenCV ≥ 4.4, where SIFT is in the main
-`features2d` module). The same driver source builds against OpenCV 4 or 5.
+Ubuntu **24.04 or newer** (its apt `meson` is ≥ 0.62, required by libfprint
+1.94.100, and OpenCV ≥ 4.4 has SIFT in the main `features2d` module). The same
+driver source builds against OpenCV 4 or 5. On 22.04 the build works only with
+a newer meson than the apt default (e.g. `pipx install meson`).
 
 ```bash
 git clone https://github.com/ejsergeev/libfprint-goodix-gm168sec.git
@@ -126,8 +128,7 @@ EOF
 ```
 
 Then continue with the pre-shared key and enrolment steps below (they are
-OS-independent). The `.deb` is built and **test-installed on Ubuntu 22.04 and
-24.04 in CI** (`.github/workflows/build-deb.yml`).
+OS-independent). The `.deb` is built and **test-installed on Ubuntu 24.04 in CI** (`.github/workflows/build-deb.yml`).
 
 ## Pre-shared key (required)
 

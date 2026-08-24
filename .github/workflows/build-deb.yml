@@ -4,8 +4,10 @@ name: build-deb
 # libfprint. Runs the same build-deb.sh a user runs, then test-installs the
 # resulting package on top of a stock Ubuntu that already has fprintd +
 # libfprint-2-2 pulled in, catching any Provides/Conflicts/Replaces or
-# dependency mistakes. Matrix covers the OpenCV-4 Ubuntu releases (>= 22.04,
-# where SIFT is in the main features2d module).
+# dependency mistakes. Targets Ubuntu 24.04+ (its apt meson is >= 0.62, which
+# libfprint 1.94.100 requires; 22.04 ships meson 0.61 and would need a newer
+# one from pip). OpenCV 4.x on these releases has SIFT in the main features2d
+# module.
 
 on:
   push:
@@ -19,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        release: [ "ubuntu:22.04", "ubuntu:24.04" ]
+        release: [ "ubuntu:24.04" ]
     steps:
       - uses: actions/checkout@v4
 
