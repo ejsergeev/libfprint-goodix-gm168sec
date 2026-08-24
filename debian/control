@@ -10,6 +10,7 @@ Build-Depends:
  libglib2.0-dev,
  libgusb-dev,
  libgudev-1.0-dev,
+ libudev-dev,
  libssl-dev,
  libpixman-1-dev,
  libopencv-dev (>= 4.4),

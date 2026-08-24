@@ -5355,7 +5355,7 @@ index e837e56..dd2135f 100644
      'udev': files(),
      'virtual': files('drivers/virtual-device-listener.c'),
 diff --git c/meson.build w/meson.build
-index e406702..04b73c8 100644
+index e406702..6055b4b 100644
 --- c/meson.build
 +++ w/meson.build
 @@ -114,6 +114,19 @@ have_spi = host_machine.system() == 'linux'
@@ -5386,7 +5386,7 @@ index e406702..04b73c8 100644
      'goodixmoc': {},
      'nb1010': {},
      'fpcmoc': {},
-@@ -244,6 +258,30 @@ foreach i : driver_helpers
+@@ -244,6 +258,39 @@ foreach i : driver_helpers
          endif
  
          optional_deps += openssl_dep
@@ -5406,12 +5406,21 @@ index e406702..04b73c8 100644
 +        else
 +            opencv_modules = ['opencv_core', 'opencv_imgproc', 'opencv_features2d', 'opencv_flann', 'opencv_calib3d']
 +        endif
++        # Include dirs as plain -I strings (not a dependency object): passing
++        # the opencv pkg-config dependency itself — even a partial one — leaks
++        # its identity/link line into g-ir-scanner and breaks the .gir build
++        # (see the note above). OpenCV 5's .pc exposes an 'includedir'
++        # variable but OpenCV 4's does not (it uses includedir_old/_new), so
++        # ask pkg-config for the -I flags directly, which works for both.
++        opencv_pc = have_opencv5 ? 'opencv5' : 'opencv4'
++        opencv_cflags = run_command('pkg-config', '--cflags-only-I', opencv_pc,
++                                    check: true).stdout().strip().split()
 +        opencv_libs = []
 +        foreach opencv_module : opencv_modules
 +            opencv_libs += cpp.find_library(opencv_module)
 +        endforeach
 +        optional_deps += declare_dependency(
-+            compile_args: '-I' + opencv_probe.get_variable(pkgconfig: 'includedir'),
++            compile_args: opencv_cflags,
 +            dependencies: opencv_libs,
 +        )
      elif i == 'udev'

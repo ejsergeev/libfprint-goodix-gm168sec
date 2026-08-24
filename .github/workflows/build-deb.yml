@@ -31,7 +31,7 @@ jobs:
               apt-get install -y --no-install-recommends \
                 build-essential devscripts debhelper meson ninja-build pkg-config \
                 git ca-certificates \
-                libglib2.0-dev libgusb-dev libgudev-1.0-dev libssl-dev \
+                libglib2.0-dev libgusb-dev libgudev-1.0-dev libudev-dev libssl-dev \
                 libpixman-1-dev libopencv-dev libcairo2-dev \
                 libgirepository1.0-dev gobject-introspection python3
 
@@ -40,14 +40,21 @@ jobs:
               # package must satisfy via Provides.
               apt-get install -y --no-install-recommends fprintd libfprint-2-2 || true
 
-              ./build-deb.sh
+              bash build-deb.sh
 
               echo "==== test install ===="
               apt-get install -y ./libfprint-goodix-gm168sec_*.deb
               echo "==== verify our drivers are in the installed library ===="
               LIB=$(dpkg -L libfprint-goodix-gm168sec | grep -m1 "libfprint-2.so.2.0.0")
-              strings "$LIB" | grep -q goodixgm168sigfm
-              echo "OK: goodixgm168sigfm present in $LIB"
+              # Write strings to a file first: "strings | grep -q" would make
+              # grep close the pipe, strings die with SIGPIPE, and pipefail
+              # report the pipeline as failed even on a match. Check the GType
+              # name, a .rodata string that survives stripping and only exists
+              # if the driver is compiled in.
+              strings "$LIB" > /tmp/libstrings.txt
+              grep -q FpiDeviceGoodixGm168Sigfm /tmp/libstrings.txt \
+                && echo "OK: goodixgm168sigfm driver present in $LIB" \
+                || { echo "FAIL: driver not in library"; exit 1; }
               echo "==== fprintd still satisfied? ===="
               dpkg -s fprintd >/dev/null && echo "fprintd still installed"
             '

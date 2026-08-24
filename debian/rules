@@ -22,9 +22,16 @@ override_dh_auto_configure:
 	dh_auto_configure -- \
 	  -Ddrivers=all \
 	  -Dinstalled-tests=false \
-	  -Dgtk-doc=false \
 	  -Dintrospection=true \
-	  -Ddoc=false
+	  -Ddoc=false \
+	  -Dudev_rules=disabled \
+	  -Dudev_hwdb=disabled
+
+# The libfprint test suite (umockdev + python3-dbusmock virtual devices) is
+# validated by the Arch CI; the .deb only needs the library to build, so skip
+# it here rather than pulling the whole test harness into the Build-Depends.
+override_dh_auto_test:
+	:
 
 # Ship the complete meson install output (runtime library + introspection
 # typelib/gir + dev headers + .pc + udev metadata) in this single package,
