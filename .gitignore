@@ -5,3 +5,9 @@
 *.pkg.tar.zst
 *.pkg.tar.xz
 *.log
+
+# Debian build artifacts
+.deb-build/
+*.deb
+*.buildinfo
+*.changes

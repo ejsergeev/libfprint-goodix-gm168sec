@@ -1,0 +1,39 @@
+#!/usr/bin/make -f
+# Build the GM168SEC-patched libfprint as a drop-in replacement for the
+# stock libfprint-2-2 (and gir1.2-fprint-2.0). The drivers are compiled into
+# libfprint-2.so.2, so shipping the patched runtime library is enough.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+# Resolve the exact version (with epoch) of the stock libfprint-2-2 available
+# on THIS build host, so our versioned Provides matches whatever this Ubuntu
+# release ships and satisfies dependants like fprintd (which may require an
+# epoch, e.g. "libfprint-2-2 (>= 1:1.94)"). Fall back to a sensible epoch if
+# the stock package is unknown at build time.
+STOCK_VERSION := $(shell (apt-cache show libfprint-2-2 2>/dev/null | sed -n 's/^Version: //p' | sort -V | tail -1) || true)
+ifeq ($(strip $(STOCK_VERSION)),)
+STOCK_VERSION := 1:1.94.100
+endif
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+	dh_auto_configure -- \
+	  -Ddrivers=all \
+	  -Dinstalled-tests=false \
+	  -Dgtk-doc=false \
+	  -Dintrospection=true \
+	  -Ddoc=false
+
+# Ship the complete meson install output (runtime library + introspection
+# typelib/gir + dev headers + .pc + udev metadata) in this single package,
+# which Provides/Replaces libfprint-2-2, libfprint-2-dev and
+# gir1.2-fprint-2.0. Installing straight into the package dir avoids any
+# per-file .install globbing that could silently drift across Ubuntu
+# releases.
+override_dh_auto_install:
+	dh_auto_install --destdir=debian/libfprint-goodix-gm168sec
+
+override_dh_gencontrol:
+	dh_gencontrol -- -Vstock:Version='$(STOCK_VERSION)'

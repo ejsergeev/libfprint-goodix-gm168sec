@@ -1,9 +1,9 @@
-diff --git a/libfprint/drivers/goodixgm168sigfm/README.md b/libfprint/drivers/goodixgm168sigfm/README.md
+diff --git c/libfprint/drivers/goodixgm168sigfm/README.md w/libfprint/drivers/goodixgm168sigfm/README.md
 new file mode 100644
-index 0000000..2551237
+index 0000000..f43ea48
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/README.md
-@@ -0,0 +1,120 @@
++++ w/libfprint/drivers/goodixgm168sigfm/README.md
+@@ -0,0 +1,224 @@
 +# goodixgm168sigfm — native libfprint FpDevice driver (SIGFM matcher)
 +
 +A **separate** driver from `goodixgm168` (the capture-only `FpImageDevice`, which
@@ -49,11 +49,114 @@ index 0000000..2551237
 +sudo ../../../../hwtest/run-fpdevice-test.sh verifyother  # different finger -> NO MATCH
 +```
 +
++## Quality-gated enrollment (research/38)
++
++`fprintd-enroll` collects **quality touches, not merely 14 captures**. Each
++physical touch is judged when its capture window ends:
++
++* **rejected** (does not consume a stage; fprintd asks to retry): no SIFT
++  features; finger present in fewer than `GM168_ENROLL_MIN_FRAMES` (2) frames
++  (a tap — offline, 1-frame presses collapse template quality);
++  best-frame keypoints below `GM168_ENROLL_MIN_KEYPOINTS` (60 — obviously
++  partial contact; every deliberate dataset press measures ≥ 122);
++* **rejected as redundant** (research/39 P1): once the consistent core
++  exists, a touch that is a near-duplicate of an accepted one (best pair
++  ≥ `GM168_ENROLL_TREDUNDANT`, default 2×TVERIFY) is redirected — "place a
++  slightly different part of the finger" — so the 14 slots tile the finger
++  instead of restating one spot (the dominant real-world failure: an
++  enrollment of 14 stamps of one spot verified at 6% per press). After
++  `GM168_ENROLL_MAX_REDUNDANT_REJECTS` (2) consecutive redirects the touch
++  is accepted anyway, so a user who cannot shift still enrolls;
++* **accepted**: advances the stage count (capped at 13 until the template
++  is validated — the 14th stage is only granted to a validated template).
++
++After 14 accepted touches the template is validated: the largest
++mutually-matching cluster at `TGATE` over the **deduplicated** set must
++reach `MIN_ENROLL` (research/34, unchanged). Leave-one-out stats are logged
++as diagnostics (`GM168_ENROLL_MIN_LOO` default 0 — the research/38 LOO gate
++was retracted in research/39: its separation was an artifact of
++near-duplicate presses validating each other). If validation fails, fprintd
++keeps asking for additional touches within the budgets
++(`GM168_ENROLL_MAX_ATTEMPTS` 40, `GM168_ENROLL_MAX_PRESSES` 20,
++`GM168_ENROLL_MAX_CONSEC_REJECTS` 6); if it still fails, enrollment errors
++out instead of storing a template that cannot log in.
++
++**Physical touch lifecycle**: one DOWN→UP contact is at most one enrollment
++touch. The touch verdict is reported the moment the capture window ends
++(immediate feedback while the finger may still be down), and the press
++machine then re-arms finger detection and polls until the sensor confirms
++the lift (explicit non-touch FDT status, or a quiet 300 ms poll window after
++a re-arm) before the next touch can begin — bounded by a 30 s deadline so a
++walked-away user gets an error, not a blocked device. Holding the finger
++down never produces a second touch; frames are never touches.
++
++There is deliberately **no per-touch placement-consistency rejection**: it
++was measured to destroy good enrollments (genuine presses of known-good
++fingers score 0 against most siblings; chain connectivity emerges from later
++presses). Consistency is enforced by the final cluster + LOO validation.
++
++## Rehearsal phase (research/41b, opt-in)
++
++The measured day-0 failure mode (research/39): enrollment samples a narrow
++ritual placement distribution while login samples the natural approach
++distribution, so a template can validate perfectly and still verify at 6%
++minutes later. The adaptive gallery closes that gap over days because it may
++only learn from presses that already scored ≥ `TVERIFY`; during
++**enrollment**, identity is established by the session itself — the same
++trust that admits the other 14 presses — so sub-threshold genuine presses
++can be learned safely.
++
++With `GM168_ENROLL_REHEARSE=K` (default 0 = off), a validated template does
++not complete immediately: the user is asked to "press as you would at
++login". A rehearsal touch that verifies ≥ `TVERIFY` against the
++gallery-so-far counts toward K consecutive passes — unless it is a
++near-duplicate (pair ≥ 2×TVERIFY) of the immediately preceding rehearsal
++touch, which proves only that the user can repeat that press (measured:
++three such "passes" seconds apart preceded two all-miss verify sessions);
++those prompt "lift your hand fully away, then press once more" and are not
++counted (with the standard 2-consecutive escape). A pass that only just
++clears the bar (< 2×TVERIFY) is additionally learned as coverage. A touch
++that fails to verify (after the usual quality gates and the same-contact
++bound) is **appended to the gallery**, capped at
++`GM168_ENROLL_REHEARSE_MAX_APPENDS` (12) and the 32-press matrix bound — rehearsal capacity is deliberately independent of
++`GM168_ENROLL_MAX_PRESSES` (the first hardware run showed the shared budget
++cutting rehearsal off after 6 learns, completing by capacity instead of by
++demonstrated recognition). Enrollment completes on K consecutive passes, or
++best-effort when capacity or budgets run out — a validated base template is
++never failed by rehearsal. Offline evidence (research/41, cross-sitting stream at the
++deployed point): in-stream GAR 42% → 58%, 78% in the back half as coverage
++converges; impostor panel 0/127 accepted, max 789 — the same surface class
++the deployed adaptive gallery grows over its first week, realised at
++enrollment time instead.
++
++## Fusion verify channel (research/39 P2, opt-in)
++
++A verify press whose sigfm score lands just under `TVERIFY` can be confirmed
++by an independent geometric check on the same SIFT features: RANSAC
++rigid-transform inliers (`gm168_sigfm_ransac_inliers`). Enabled by setting
++BOTH `GM168_TFUSE_SIG` and `GM168_TFUSE_INL` (recommended 500 and 9 at the
++deployed operating point): a press with `sigfm ∈ [TFUSE_SIG, TVERIFY)` AND
++`inliers ≥ TFUSE_INL` is accepted. Engine-path calibration (cross-sitting
++genuine, 388-impostor panel): sigfm alone 40% GAR at 0 false accepts; fused
++**65% at the same 0** — worst joint impostor (366, 13) at 73% of the box.
++The check only runs for the near-miss band, so clear matches and clear
++rejects pay nothing. Fusion-accepted presses do NOT teach the adaptive
++gallery (learning stays gated on the full `TVERIFY`).
++
++All `GM168_ENROLL_*` values are environment-tunable for development; the
++defaults above were measured in research/38 on the ten-finger and
++cross-sitting datasets. The offline harness that reproduces those
++measurements and drives this exact policy code over the datasets is
++`hwtest/enroll-quality-offline.c`.
++
 +## Files
 +- `goodix_gm168_sigfm.c` — the FpDevice driver (class, vfuncs, engine + FpPrint wiring).
++- `goodix_gm168_enroll.{h,c}` — enrollment quality policy (per-touch gates,
++  incremental score matrix, cluster + leave-one-out template validation).
 +- `sigfm_engine.{h,cpp}` — C API over SIGFM: `gm168_sigfm_enroll` (quality gate),
-+  `gm168_sigfm_gallery_load`, `gm168_sigfm_verify`. Operating point in the header
-+  (`TGATE=15, MIN_ENROLL=5, TVERIFY=60, NR_ENROLL=14, MAX_RETRY=5`).
++  `gm168_sigfm_gallery_load`, `gm168_sigfm_verify`. Default operating point in the
++  header (`TGATE=15, MIN_ENROLL=5, TVERIFY=60, NR_ENROLL=14, MAX_RETRY=5`);
++  the deployed point is env-tuned via `GM168_T*`/`SIGFM_*` (research/37 §4b).
 +- `goodix_gm168_pp.{h,c}` — route-B raw16+bg → 8-bit ridge image.
 +- `sigfm.cpp/.hpp`, `img-info.hpp`, `binary.hpp` — vendored SIGFM (LGPL-2.1), unmodified.
 +- `meson.build` — reference source list + OpenCV dep.
@@ -79,7 +182,7 @@ index 0000000..2551237
 +   ```meson
 +   elif i == 'opencv'
 +       opencv_libs = []
-+       foreach opencv_module : ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann']
++       foreach opencv_module : ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann', 'opencv_calib', 'opencv_geometry']
 +           opencv_libs += cpp.find_library(opencv_module)
 +       endforeach
 +       optional_deps += declare_dependency(
@@ -93,6 +196,7 @@ index 0000000..2551237
 +   'goodixgm168sigfm' : files(
 +       'drivers/goodixgm168sigfm/goodix_gm168_sigfm.c',
 +       'drivers/goodixgm168sigfm/goodix_gm168_pp.c',
++       'drivers/goodixgm168sigfm/goodix_gm168_enroll.c',
 +       'drivers/goodixgm168sigfm/sigfm_engine.cpp',
 +       'drivers/goodixgm168sigfm/sigfm.cpp',
 +       'drivers/goodixgm168/goodix_gm168_proto.c',
@@ -124,11 +228,11 @@ index 0000000..2551237
 +`sigfm.*` are LGPL-2.1 from `github.com/goodix-fp-linux-dev/sigfm`, vendored
 +unmodified. The OpenCV dependency is why upstream MR !418 is unmerged; this driver
 +is intended for a local/AUR build, not a mainline-libfprint submission.
-diff --git a/libfprint/drivers/goodixgm168sigfm/binary.hpp b/libfprint/drivers/goodixgm168sigfm/binary.hpp
+diff --git c/libfprint/drivers/goodixgm168sigfm/binary.hpp w/libfprint/drivers/goodixgm168sigfm/binary.hpp
 new file mode 100644
 index 0000000..da9c740
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/binary.hpp
++++ w/libfprint/drivers/goodixgm168sigfm/binary.hpp
 @@ -0,0 +1,215 @@
 +
 +#pragma once
@@ -345,11 +449,768 @@ index 0000000..da9c740
 +    }
 +};
 +} // namespace bin
-diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
+diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.c
+new file mode 100644
+index 0000000..4a9e651
+--- /dev/null
++++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.c
+@@ -0,0 +1,482 @@
++/*
++ * Enrollment quality policy implementation (see goodix_gm168_enroll.h).
++ *
++ * All match scores are computed ONCE, incrementally, when a touch is
++ * accepted: the directed score dir(i,j) — press i's frames against press j's
++ * representative template — is what a verify of press i against a gallery
++ * holding only press j would score. From that single matrix:
++ *
++ *   pair(i,j) = MAX (dir(i,j), dir(j,i))   — the cluster edges, identical to
++ *                                            gm168_sigfm_enroll's press_pair;
++ *   loo(i)    = max over j != i of dir(i,j) — press i's leave-one-out verify
++ *                                            score against the rest.
++ *
++ * So the final validation is pure integer work, and the per-touch matching
++ * cost is spread across the enrollment instead of stalling at the end.
++ */
++#include "goodix_gm168_enroll.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++struct Gm168Enroll
++{
++  Gm168EnrollParams p;
++
++  SigfmPress *press[GM168_ENROLL_HARD_MAX_PRESSES];
++  int         n;
++
++  /* dir[i][j]: press i's frames vs press j's representative template. */
++  int dir[GM168_ENROLL_HARD_MAX_PRESSES][GM168_ENROLL_HARD_MAX_PRESSES];
++
++  int attempts;
++  int consec_rejects;
++  int consec_redundant;
++  int last_best_pair;
++
++  gboolean rehearsing;
++  int rehearse_pass;      /* consecutive rehearsal passes */
++  int rehearse_appends;   /* presses learned during rehearsal */
++  int last_score;         /* verify-direction score of the last rehearsal touch */
++
++  /* Most recent rehearsal touch, for temporal decorrelation of passes
++   * (hardware run 2026-08-24: three "consecutive passes" 2-3 s apart were
++   * quick re-presses of the placement learned seconds earlier and certified
++   * nothing about the login distribution — verify scored 74-485 within a
++   * minute). Owned by the policy iff last_reh_owned (a learned press is
++   * owned by the gallery instead). */
++  SigfmPress *last_reh;
++  gboolean    last_reh_owned;
++  int         consec_repeat;
++};
++
++static void
++set_last_reh (Gm168Enroll *e, SigfmPress *press, gboolean owned)
++{
++  if (e->last_reh != NULL && e->last_reh_owned)
++    gm168_sigfm_press_free (e->last_reh);
++  e->last_reh = press;
++  e->last_reh_owned = owned;
++}
++
++void
++gm168_enroll_params_init (Gm168EnrollParams *p, int tgate, int tverify)
++{
++  p->tgate = tgate;
++  p->tverify = tverify;
++
++  p->nr_enroll = GM168_SIGFM_NR_ENROLL;
++  p->min_enroll = GM168_SIGFM_MIN_ENROLL;
++
++  /* Defaults measured in research/38 on the ten-finger + cross-sitting
++   * datasets; see the header for the evidence behind each. */
++  p->min_frames = 2;
++  p->min_keypoints = 60;
++  /*
++   * Leave-one-out is a logged diagnostic, not a gate, since research/39 P1:
++   * the separation research/38 measured for loo_pass at TVERIFY was a twin
++   * artifact (near-duplicate presses validate each other; with the
++   * redundancy gate deduplicating the set, a KNOWN-GOOD enrollment — 40%
++   * true cross-sitting GAR — measures loo_pass 0), and every known-bad
++   * finger is already refused by the cluster gate alone (all measure
++   * cluster <= 2 vs min_enroll 5). Raise via GM168_ENROLL_MIN_LOO only for
++   * experiments.
++   */
++  p->min_loo = 0;
++
++  /* Coverage: a placement the accepted set already verifies at twice the
++   * production threshold adds nothing a fifteenth stamp would not; see the
++   * header note for the measured healthy/pathological distributions. */
++  p->redundant = 2 * tverify;
++  p->max_redundant_rejects = 2;
++  /* Same-contact re-captures measure >= ~100 x tverify at the deployed
++   * point; 50 x keeps margin below that while staying far above the
++   * ~19 x maximum of distinct deliberate presses. */
++  p->hard_redundant = 50 * tverify;
++
++  /* 14 accepted + up to 2 redundancy re-prompts for each post-core slot
++   * must fit the budget, so it is higher than the pre-P1 value of 30. */
++  p->max_attempts = 40;
++  p->max_presses = 20;
++  p->max_consec_rejects = 6;
++
++  /* Rehearsal is opt-in (research/41b); the offline evidence is
++   * single-operator, so the default stays the hardware-validated flow.
++   * Append cap: the first hardware run consumed 6 learns in its first six
++   * casual presses without converging, and the offline stream needed 8
++   * appends over 19 presses; 12 gives the phase room to reach the
++   * consecutive-pass receipt while 14+12 stays under the matrix bound. */
++  p->rehearse_k = 0;
++  p->rehearse_max_appends = 12;
++}
++
++Gm168Enroll *
++gm168_enroll_new (const Gm168EnrollParams *p)
++{
++  Gm168Enroll *e = g_new0 (Gm168Enroll, 1);
++
++  e->p = *p;
++  e->p.max_presses = CLAMP (e->p.max_presses, e->p.nr_enroll,
++                            GM168_ENROLL_HARD_MAX_PRESSES);
++  return e;
++}
++
++void
++gm168_enroll_free (Gm168Enroll *e)
++{
++  if (e == NULL)
++    return;
++  if (e->last_reh != NULL && e->last_reh_owned)
++    gm168_sigfm_press_free (e->last_reh);
++  for (int i = 0; i < e->n; i++)
++    gm168_sigfm_press_free (e->press[i]);
++  g_free (e);
++}
++
++const Gm168EnrollParams *
++gm168_enroll_params (const Gm168Enroll *e)
++{
++  return &e->p;
++}
++
++int
++gm168_enroll_accepted (const Gm168Enroll *e)
++{
++  return e->n;
++}
++
++int
++gm168_enroll_attempts (const Gm168Enroll *e)
++{
++  return e->attempts;
++}
++
++gboolean
++gm168_enroll_have_target (const Gm168Enroll *e)
++{
++  return e->n >= e->p.nr_enroll;
++}
++
++gboolean
++gm168_enroll_can_continue (const Gm168Enroll *e)
++{
++  if (e->attempts >= e->p.max_attempts ||
++      e->consec_rejects >= e->p.max_consec_rejects)
++    return FALSE;
++  /* Rehearsal deliberately grows past max_presses (its own caps govern);
++   * bounding it here made the first quality-reject after max_presses
++   * force-complete the enrollment (hardware run 2026-08-24, iteration 3). */
++  if (e->rehearsing)
++    return e->n < GM168_ENROLL_HARD_MAX_PRESSES;
++  return e->n < e->p.max_presses;
++}
++
++/* Largest connected component over pair(i,j) >= tgate. */
++static int
++largest_cluster (const Gm168Enroll *e)
++{
++  int comp[GM168_ENROLL_HARD_MAX_PRESSES];
++  int best = 0;
++
++  for (int i = 0; i < e->n; i++)
++    comp[i] = -1;
++  for (int i = 0; i < e->n; i++)
++    {
++      int stack[GM168_ENROLL_HARD_MAX_PRESSES], sp = 0, size = 0;
++
++      if (comp[i] >= 0)
++        continue;
++      stack[sp++] = i;
++      comp[i] = i;
++      while (sp > 0)
++        {
++          int u = stack[--sp];
++
++          size++;
++          for (int v = 0; v < e->n; v++)
++            if (comp[v] < 0 &&
++                MAX (e->dir[u][v], e->dir[v][u]) >= e->p.tgate)
++              {
++                comp[v] = i;
++                stack[sp++] = v;
++              }
++        }
++      if (size > best)
++        best = size;
++    }
++  return best;
++}
++
++Gm168EnrollTouch
++gm168_enroll_touch (Gm168Enroll *e, SigfmPress *press)
++{
++  int kp = gm168_sigfm_press_keypoints (press);
++  int frames = gm168_sigfm_press_frames (press);
++  int new_dir[GM168_ENROLL_HARD_MAX_PRESSES];
++  int rev_dir[GM168_ENROLL_HARD_MAX_PRESSES];
++  int best_pair = 0;
++  Gm168EnrollTouch reject = GM168_ENROLL_TOUCH_ACCEPT;
++
++  if (e->attempts >= e->p.max_attempts)
++    return GM168_ENROLL_TOUCH_FAIL_ATTEMPTS;
++  e->attempts++;
++
++  /* --- capture-quality gates: a bad capture never consumes a stage --- */
++  if (kp <= 0)
++    reject = GM168_ENROLL_TOUCH_REJECT_EMPTY;
++  else if (frames < e->p.min_frames)
++    reject = GM168_ENROLL_TOUCH_REJECT_FRAMES;
++  else if (kp < e->p.min_keypoints)
++    reject = GM168_ENROLL_TOUCH_REJECT_KEYPOINTS;
++
++  if (reject != GM168_ENROLL_TOUCH_ACCEPT)
++    {
++      e->consec_redundant = 0;
++      if (++e->consec_rejects >= e->p.max_consec_rejects)
++        return GM168_ENROLL_TOUCH_FAIL_CONSEC;
++      return reject;
++    }
++
++  for (int j = 0; j < e->n; j++)
++    {
++      new_dir[j] = gm168_sigfm_press_score_vs_rep (press, e->press[j]);
++      rev_dir[j] = gm168_sigfm_press_score_vs_rep (e->press[j], press);
++      best_pair = MAX (best_pair, MAX (new_dir[j], rev_dir[j]));
++    }
++
++  /* --- same-contact gate (see hard_redundant in the header): a re-capture
++   * of the SAME physical contact must never become a second touch. Always
++   * rejected, no escape valve; the attempt budget bounds a stubborn hold
++   * without tripping the consecutive-reject abort (the prompt tells the
++   * user exactly how to proceed). Applies during rehearsal too — a held
++   * finger must neither stream passes nor stream learns. --- */
++  if (e->n > 0 && best_pair >= e->p.hard_redundant)
++    {
++      e->last_best_pair = best_pair;
++      return GM168_ENROLL_TOUCH_REJECT_REDUNDANT;
++    }
++
++  /* --- rehearsal phase (research/41b, see the header): score the touch
++   * exactly as a production verify against the gallery-so-far (probe frames
++   * vs each press's rep = the serialized template set). A pass counts
++   * toward completion; a fail is a genuine placement the gallery does not
++   * cover — learn it, capacity permitting. On EVERY REHEARSAL_* verdict the
++   * policy takes ownership of the press (kept as last_reh for the
++   * decorrelation check, or committed to the gallery). --- */
++  if (e->rehearsing)
++    {
++      int score = 0;
++      int prev_corr = 0;
++
++      for (int j = 0; j < e->n; j++)
++        score = MAX (score, new_dir[j]);
++      e->last_score = score;
++      e->last_best_pair = best_pair;
++      e->consec_rejects = 0;
++      e->consec_redundant = 0;
++
++      if (e->last_reh != NULL)
++        prev_corr = MAX (gm168_sigfm_press_score_vs_rep (press, e->last_reh),
++                         gm168_sigfm_press_score_vs_rep (e->last_reh, press));
++
++      if (score >= e->p.tverify)
++        {
++          /* Temporal decorrelation (hardware 2026-08-24): a pass that is a
++           * near-duplicate of the touch seconds before it only proves the
++           * user can repeat THAT touch — three such "passes" (re-presses of
++           * a placement learned moments earlier, 4712-4796 vs the previous
++           * touch's spot) were followed by two all-miss verify sessions.
++           * Such a pass does not count; ask for a fresh approach. Bounded
++           * escape so a genuinely tight presser still completes. */
++          if (prev_corr >= e->p.redundant &&
++              e->consec_repeat < e->p.max_redundant_rejects)
++            {
++              e->consec_repeat++;
++              set_last_reh (e, press, TRUE);
++              return GM168_ENROLL_TOUCH_REHEARSAL_REPEAT;
++            }
++          e->consec_repeat = 0;
++          e->rehearse_pass++;
++          /* A pass that only just clears the bar is itself novel coverage:
++           * learn it too (a near-duplicate of a stored template scores far
++           * above 2x tverify and is excluded). */
++          if (score < 2 * e->p.tverify &&
++              e->n < GM168_ENROLL_HARD_MAX_PRESSES &&
++              e->rehearse_appends < e->p.rehearse_max_appends)
++            {
++              for (int j = 0; j < e->n; j++)
++                {
++                  e->dir[e->n][j] = new_dir[j];
++                  e->dir[j][e->n] = rev_dir[j];
++                }
++              e->dir[e->n][e->n] = 0;
++              e->press[e->n] = press;
++              e->n++;
++              e->rehearse_appends++;
++              set_last_reh (e, press, FALSE);
++            }
++          else
++            {
++              set_last_reh (e, press, TRUE);
++            }
++          return GM168_ENROLL_TOUCH_REHEARSAL_PASS;
++        }
++
++      e->consec_repeat = 0;
++      e->rehearse_pass = 0;
++      /* Rehearsal has its OWN capacity (hardware run 2026-08-24: bounding
++       * learns by max_presses cut rehearsal off after 6 learns and completed
++       * the enrollment by capacity instead of by demonstrated recognition —
++       * the receipt the phase exists for). Only the matrix hard bound and
++       * the rehearsal append cap apply here. */
++      if (e->n >= GM168_ENROLL_HARD_MAX_PRESSES ||
++          e->rehearse_appends >= e->p.rehearse_max_appends)
++        {
++          set_last_reh (e, press, TRUE);
++          return GM168_ENROLL_TOUCH_REHEARSAL_FULL;
++        }
++
++      for (int j = 0; j < e->n; j++)
++        {
++          e->dir[e->n][j] = new_dir[j];
++          e->dir[j][e->n] = rev_dir[j];
++        }
++      e->dir[e->n][e->n] = 0;
++      e->press[e->n] = press;
++      e->n++;
++      e->rehearse_appends++;
++      set_last_reh (e, press, FALSE);
++      return GM168_ENROLL_TOUCH_REHEARSAL_LEARN;
++    }
++
++  /* --- coverage gate (research/39 P1): once the consistent core exists,
++   * redirect near-duplicate touches to a new spot. Note the asymmetry with
++   * the REMOVED outlier gate (see the header): rejecting a NOVEL touch can
++   * destroy an enrollment, rejecting a DUPLICATE costs nothing — any shift
++   * of the finger passes, and after max_redundant_rejects the touch is
++   * accepted regardless. There is deliberately no consistency rejection
++   * here; consistency is judged in gm168_enroll_validate. --- */
++  if (e->n > 0 && best_pair >= e->p.redundant &&
++      largest_cluster (e) >= e->p.min_enroll &&
++      e->consec_redundant < e->p.max_redundant_rejects)
++    {
++      e->consec_redundant++;
++      e->last_best_pair = best_pair;
++      if (++e->consec_rejects >= e->p.max_consec_rejects)
++        return GM168_ENROLL_TOUCH_FAIL_CONSEC;
++      return GM168_ENROLL_TOUCH_REJECT_REDUNDANT;
++    }
++
++  /* --- accepted: commit the press and its matrix row/column --- */
++  for (int j = 0; j < e->n; j++)
++    {
++      e->dir[e->n][j] = new_dir[j];
++      e->dir[j][e->n] = rev_dir[j];
++    }
++  e->dir[e->n][e->n] = 0;
++  e->press[e->n] = press;
++  e->n++;
++  e->last_best_pair = best_pair;
++
++  e->consec_rejects = 0;
++  e->consec_redundant = 0;
++
++  return e->n <= e->p.nr_enroll ? GM168_ENROLL_TOUCH_ACCEPT
++                                : GM168_ENROLL_TOUCH_ACCEPT_EXTRA;
++}
++
++int
++gm168_enroll_last_best_pair (const Gm168Enroll *e)
++{
++  return e->last_best_pair;
++}
++
++void
++gm168_enroll_start_rehearsal (Gm168Enroll *e)
++{
++  e->rehearsing = TRUE;
++  e->rehearse_pass = 0;
++}
++
++gboolean
++gm168_enroll_rehearsing (const Gm168Enroll *e)
++{
++  return e->rehearsing;
++}
++
++gboolean
++gm168_enroll_rehearsal_done (const Gm168Enroll *e)
++{
++  if (!e->rehearsing)
++    return FALSE;
++  if (e->rehearse_pass >= e->p.rehearse_k)
++    return TRUE;
++  /* Best-effort completion: with no learn capacity left, further touches
++   * cannot improve the gallery — the validated base template stands.
++   * Rehearsal capacity is independent of max_presses (see the learn path). */
++  return e->n >= GM168_ENROLL_HARD_MAX_PRESSES ||
++         e->rehearse_appends >= e->p.rehearse_max_appends;
++}
++
++int
++gm168_enroll_rehearsal_passes (const Gm168Enroll *e)
++{
++  return e->rehearse_pass;
++}
++
++int
++gm168_enroll_rehearsal_appends (const Gm168Enroll *e)
++{
++  return e->rehearse_appends;
++}
++
++int
++gm168_enroll_last_score (const Gm168Enroll *e)
++{
++  return e->last_score;
++}
++
++static int
++cmp_int (const void *a, const void *b)
++{
++  return *(const int *) a - *(const int *) b;
++}
++
++gboolean
++gm168_enroll_validate (const Gm168Enroll *e, Gm168EnrollStats *stats)
++{
++  int loo[GM168_ENROLL_HARD_MAX_PRESSES];
++  Gm168EnrollStats s = { 0 };
++
++  if (e->n == 0)
++    return FALSE;
++
++  s.cluster = largest_cluster (e);
++
++  for (int i = 0; i < e->n; i++)
++    {
++      loo[i] = 0;
++      for (int j = 0; j < e->n; j++)
++        if (j != i && e->dir[i][j] > loo[i])
++          loo[i] = e->dir[i][j];
++      if (loo[i] >= e->p.tverify)
++        s.loo_pass++;
++    }
++
++  qsort (loo, e->n, sizeof (int), cmp_int);
++  s.loo_min = loo[0];
++  s.loo_median = loo[e->n / 2];
++  s.loo_max = loo[e->n - 1];
++
++  if (stats != NULL)
++    *stats = s;
++
++  return s.cluster >= e->p.min_enroll && s.loo_pass >= e->p.min_loo;
++}
++
++int
++gm168_enroll_serialize (const Gm168Enroll *e,
++                        uint8_t **out_blob, size_t *out_len)
++{
++  return gm168_sigfm_serialize_presses (e->press, e->n, out_blob, out_len);
++}
+diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.h w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.h
+new file mode 100644
+index 0000000..b5182e9
+--- /dev/null
++++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.h
+@@ -0,0 +1,263 @@
++/*
++ * Enrollment quality policy for the goodixgm168sigfm driver (research/38).
++ *
++ * The driver used to accept any touch with at least one SIFT keypoint as an
++ * enrollment stage and gate only once, on the cluster of all 14 presses.
++ * research/36 measured the failure mode that allows: an enrollment whose
++ * presses chain into one cluster at TGATE can still verify at ~7% per press
++ * at TVERIFY, because chain connectivity says nothing about verify-strength
++ * overlap. This module makes enrollment collect QUALITY touches instead of
++ * merely N touches:
++ *
++ *   per touch   — reject captures that are obviously poor (no features, too
++ *                 few finger frames, too few keypoints) or placement outliers
++ *                 while the consistent core is still unbuilt; a rejected
++ *                 touch does not advance enrollment, the user is re-prompted;
++ *   at the end  — validate the template with leave-one-out cross-validation
++ *                 at the production TVERIFY (unchanged), and keep collecting
++ *                 extra touches when validation fails, within an attempt
++ *                 budget, instead of enrolling an unreliable template.
++ *
++ * Pure policy over the SIGFM engine: no USB, no libfprint calls, so the
++ * offline harness (hwtest/enroll-quality-offline.c) can drive the exact
++ * driver code over the captured datasets.
++ */
++#pragma once
++
++#include <glib.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "sigfm_engine.h"
++
++G_BEGIN_DECLS
++
++/* Compile-time ceiling for the accepted-press set (bounds the score matrix).
++ * The runtime cap (max_presses) is clamped to this. */
++#define GM168_ENROLL_HARD_MAX_PRESSES 32
++
++typedef struct
++{
++  /* Operating point, passed in by the driver (op_tgate()/op_tverify());
++   * never defined here so the policy cannot drift from the matcher. */
++  int tgate;
++  int tverify;
++
++  /* Presses that must be ACCEPTED for the enrollment to complete
++   * (= nr_enroll_stages, so fprintd's stage count stays truthful). */
++  int nr_enroll;
++  /* Presses whose mutual cluster at tgate makes the finger enrollable
++   * (research/34, unchanged). */
++  int min_enroll;
++
++  /* --- per-touch gates (research/38 measurements) --- */
++  /* A touch must contribute at least this many frames with features.
++   * Offline: truncating dataset presses to 1 frame collapses enrollment
++   * quality (finger E: LOO pass 9/14 -> 2/14), 2 frames recovers most of
++   * it; the capture window is 4 frames, so 2 only rejects touches where
++   * the finger was absent or lifted for most of the window. */
++  int min_frames;
++  /* Best-frame keypoint floor. Every deliberate press across the ten-finger
++   * dataset measures >= 122 keypoints and the live healthy floor was 79
++   * (research/36); above that range the count does not predict match
++   * quality, so this only rejects obviously partial contact. */
++  int min_keypoints;
++
++  /*
++   * NOTE — no per-touch placement-outlier gate, deliberately. It was
++   * implemented and measured (research/38): on this 13 mm² sensor genuine
++   * presses of KNOWN-GOOD fingers score 0 against most of their siblings
++   * (finger A has presses whose best pair score over all 13 others is 0;
++   * finger I has six below 100 at tgate 250), because cluster membership is
++   * chain connectivity that only emerges from later presses. Rejecting
++   * touches that "match nothing accepted yet" destroyed good enrollments
++   * (finger E: cluster 7 -> 3, LOO pass 9 -> 1). Since the validation
++   * criteria below are monotone under adding presses, accepting a
++   * featureful touch can never make the template worse — so cross-touch
++   * consistency is enforced only where it is measurable: the final cluster
++   * gate plus leave-one-out validation.
++   */
++
++  /* --- placement coverage (research/39 P1) --- */
++  /* Once the consistent core exists (cluster >= min_enroll), a touch whose
++   * best pair score against the accepted set reaches this bound is a
++   * near-duplicate: the accepted set already verifies that placement with
++   * margin (default 2x tverify), so the slot is better spent on a new
++   * region — the user is asked to shift the finger. Measured (research/39):
++   * a healthy enrollment has about half its touches pairing < 300 (novel
++   * placements) around a consistent core, while the enrollment that
++   * verified at 6% live had every touch pairing >= 279, median ~1970 —
++   * fourteen stamps of one spot. Redundant presses also inflate the LOO
++   * validation (near-duplicate twins validate each other), which is how
++   * that template scored LOO 11/14 yet failed live. */
++  int redundant;
++  int max_redundant_rejects; /* consecutive redundancy rejects before the
++                              * touch is accepted anyway — a user who cannot
++                              * hit a new spot must still be able to enrol
++                              * (worst case equals the old behaviour) */
++  /*
++   * Hard same-contact bound (research/39 iterations 3-7): this sensor's
++   * finger-detect events cannot be trusted to delimit physical contacts
++   * (phantom event storms survive every re-arm sequence including session
++   * resets, and blocking on lifts traps users who obey "remove and retry"
++   * by pressing again), so one-contact-one-touch is enforced by CONTENT: a
++   * press whose best pair against the accepted set reaches this bound is a
++   * re-capture of the same physical contact (immediate re-captures measure
++   * pair >= ~100000 at the deployed point; distinct deliberate presses of
++   * the same finger max ~19000) and is ALWAYS rejected — no escape valve,
++   * no counter toward the consecutive-reject abort — with the same "shift
++   * your finger" prompt, which produces exactly the behaviour that ends
++   * the situation. Applies from the second touch on, before the core
++   * cluster exists.
++   */
++  int hard_redundant;
++
++  /* --- final template validation --- */
++  /* Minimum number of accepted presses whose leave-one-out score against
++   * the rest of the enrollment reaches tverify. DEFAULT 0 (diagnostic only)
++   * since research/39 P1: the good/bad separation research/38 measured for
++   * this criterion came from near-duplicate presses validating each other —
++   * with the redundancy gate deduplicating the set, known-good enrollments
++   * measure loo_pass as low as 0 while the cluster gate alone still refuses
++   * every known-bad finger (all <= 2 vs min_enroll 5). LOO stats remain in
++   * Gm168EnrollStats for the journal. */
++  int min_loo;
++
++  /* --- retry budgets --- */
++  int max_attempts;          /* total touches, accepted + rejected */
++  int max_presses;           /* accepted presses kept (>= nr_enroll) */
++  int max_consec_rejects;    /* consecutive rejected touches before aborting */
++
++  /*
++   * --- rehearsal phase (research/41b) — DEFAULT 0 = OFF ---
++   * research/39 measured the day-0 failure mode: enrollment samples a narrow
++   * ritual placement distribution while login samples the natural approach
++   * distribution, so a template can validate perfectly and still verify at
++   * 6% minutes later. The adaptive gallery closes that gap over days because
++   * it may only learn from presses that already scored >= TVERIFY (the
++   * research/38 §15c invariant). During ENROLLMENT, however, identity is
++   * established by the session itself — the same trust that admits the other
++   * 14 presses — so sub-threshold genuine presses can be learned safely.
++   *
++   * With rehearse_k > 0, once the template validates the enrollment enters a
++   * rehearsal phase ("press as you would at login"): a touch that verifies
++   * >= tverify against the gallery-so-far counts toward rehearse_k
++   * consecutive passes; a touch that fails (after the usual quality gates)
++   * is APPENDED to the gallery, capped at rehearse_max_appends and the
++   * max_presses/matrix bounds. Enrollment completes on rehearse_k
++   * consecutive passes, or best-effort when capacity/budgets run out (the
++   * validated base template always stands).
++   *
++   * Offline evidence (research/41, cross-sitting stream): in-stream GAR
++   * 42% -> 58% (78% in the back half as coverage converges); impostor panel
++   * 0/127 accepted, max 789 — the same surface class the deployed adaptive
++   * gallery grows, realised at enrollment time instead of over a week.
++   */
++  int rehearse_k;
++  int rehearse_max_appends;
++} Gm168EnrollParams;
++
++typedef enum
++{
++  GM168_ENROLL_TOUCH_ACCEPT = 0,       /* accepted, advances the stage count */
++  GM168_ENROLL_TOUCH_ACCEPT_EXTRA,     /* accepted beyond nr_enroll (validation
++                                        * retry touches; no stage advance) */
++  GM168_ENROLL_TOUCH_REJECT_EMPTY,     /* no features at all */
++  GM168_ENROLL_TOUCH_REJECT_FRAMES,    /* finger present too briefly */
++  GM168_ENROLL_TOUCH_REJECT_KEYPOINTS, /* too few keypoints (partial contact) */
++  GM168_ENROLL_TOUCH_REJECT_REDUNDANT, /* near-duplicate of an accepted touch
++                                        * while the core is already built:
++                                        * ask for a different spot */
++  GM168_ENROLL_TOUCH_FAIL_CONSEC,      /* too many consecutive rejects: abort */
++  GM168_ENROLL_TOUCH_FAIL_ATTEMPTS,    /* attempt budget exhausted: abort */
++  /* On every REHEARSAL_* verdict the POLICY takes ownership of the press
++   * (committed to the gallery, or retained for the decorrelation check). */
++  GM168_ENROLL_TOUCH_REHEARSAL_PASS,   /* verified >= tverify; counted toward
++                                        * the consecutive-pass receipt (and
++                                        * learned too when barely clearing) */
++  GM168_ENROLL_TOUCH_REHEARSAL_REPEAT, /* verified, but a near-duplicate of
++                                        * the immediately preceding rehearsal
++                                        * touch — proves nothing about the
++                                        * login distribution; not counted,
++                                        * ask for a fresh approach */
++  GM168_ENROLL_TOUCH_REHEARSAL_LEARN,  /* failed to verify: appended to the
++                                        * gallery as new coverage */
++  GM168_ENROLL_TOUCH_REHEARSAL_FULL,   /* failed to verify, no learn capacity
++                                        * remains: complete best-effort */
++} Gm168EnrollTouch;
++
++typedef struct
++{
++  int cluster;      /* largest connected component at tgate */
++  int loo_pass;     /* presses whose LOO score >= tverify */
++  int loo_min;      /* LOO score minimum over accepted presses */
++  int loo_median;   /* LOO score median */
++  int loo_max;      /* LOO score maximum */
++} Gm168EnrollStats;
++
++typedef struct Gm168Enroll Gm168Enroll;
++
++/* Fill @p with the production defaults for the given operating point.
++ * Every field can then be overridden; the driver overrides from
++ * GM168_ENROLL_* environment variables for development. */
++void gm168_enroll_params_init (Gm168EnrollParams *p, int tgate, int tverify);
++
++Gm168Enroll *gm168_enroll_new (const Gm168EnrollParams *p);
++void         gm168_enroll_free (Gm168Enroll *e);
++/* The (clamped) parameters this enrollment runs with. */
++const Gm168EnrollParams *gm168_enroll_params (const Gm168Enroll *e);
++
++/*
++ * Evaluate one captured touch. On ACCEPT/ACCEPT_EXTRA the policy takes
++ * ownership of @press and updates the incremental score matrix; on any
++ * REJECT_/FAIL_ verdict the caller keeps ownership. FAIL_ verdicts mean the
++ * enrollment as a whole should be aborted with an error.
++ */
++Gm168EnrollTouch gm168_enroll_touch (Gm168Enroll *e, SigfmPress *press);
++
++/* Accepted presses so far (the stage count is MIN (accepted, nr_enroll-1)
++ * until validation passes; see gm168_enroll_validate). */
++int      gm168_enroll_accepted (const Gm168Enroll *e);
++/* Total touches evaluated (accepted + rejected). */
++int      gm168_enroll_attempts (const Gm168Enroll *e);
++/* Best pair score of the most recently ACCEPTED touch against the previously
++ * accepted set (log-only diagnostic; see the outlier-gate note above). */
++int      gm168_enroll_last_best_pair (const Gm168Enroll *e);
++/* TRUE once nr_enroll touches have been accepted (validation may begin). */
++gboolean gm168_enroll_have_target (const Gm168Enroll *e);
++/* TRUE while the budgets allow evaluating another touch. */
++gboolean gm168_enroll_can_continue (const Gm168Enroll *e);
++
++/*
++ * Rehearsal phase (see rehearse_k above). The driver calls start_rehearsal
++ * once the template has validated; subsequent touches return REHEARSAL_*
++ * verdicts. rehearsal_done reports TRUE when rehearse_k consecutive passes
++ * were reached OR no learn capacity remains (best-effort completion — the
++ * validated base template always stands).
++ */
++void     gm168_enroll_start_rehearsal (Gm168Enroll *e);
++gboolean gm168_enroll_rehearsing (const Gm168Enroll *e);
++gboolean gm168_enroll_rehearsal_done (const Gm168Enroll *e);
++int      gm168_enroll_rehearsal_passes (const Gm168Enroll *e);
++int      gm168_enroll_rehearsal_appends (const Gm168Enroll *e);
++/* Verify-direction score of the most recent rehearsal touch against the
++ * gallery-so-far (exactly the production verify computation). */
++int      gm168_enroll_last_score (const Gm168Enroll *e);
++
++/*
++ * Final template validation: largest cluster at tgate must reach min_enroll
++ * (the research/34 gate, unchanged) AND at least min_loo presses must pass
++ * leave-one-out cross-validation at tverify (each press scored, with all its
++ * frames, against the representative templates of every other accepted
++ * press — exactly the production verify computation). All scores come from
++ * the incrementally built matrix, so this is pure integer work.
++ */
++gboolean gm168_enroll_validate (const Gm168Enroll *e, Gm168EnrollStats *stats);
++
++/* Serialize every accepted press into the SGFM gallery blob (all accepted
++ * presses passed the quality gates; the full-gallery policy of research/37
++ * finding 4 is unchanged). 0 on success; *out_blob freed with free(). */
++int gm168_enroll_serialize (const Gm168Enroll *e,
++                            uint8_t **out_blob, size_t *out_len);
++
++G_END_DECLS
+diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
 new file mode 100644
 index 0000000..fe70a6a
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
++++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.c
 @@ -0,0 +1,102 @@
 +/* Route-B preprocessing (see goodix_gm168_pp.h). */
 +#include "goodix_gm168_pp.h"
@@ -453,11 +1314,11 @@ index 0000000..fe70a6a
 +        { int v = ((int) sm[i] - (int) lv[i]) * 255 / den; out8[i] = (uint8_t) (0xff - CLMP (v, 0, 255)); }
 +    }
 +}
-diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
+diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
 new file mode 100644
 index 0000000..52cc7ab
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
++++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_pp.h
 @@ -0,0 +1,15 @@
 +/*
 + * Route-B preprocessing: GM168SEC raw 16-bit frame + captured dark background ->
@@ -474,12 +1335,12 @@ index 0000000..52cc7ab
 +
 +/* raw/bg: GM168_PP_N uint16 (row-major, width 64). out8: GM168_PP_N uint8. */
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
-diff --git a/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
+diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..0917692
+index 0000000..e9f22c1
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,2721 @@
++++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
+@@ -0,0 +1,3183 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -546,6 +1407,7 @@ index 0000000..0917692
 +#include "../goodixgm168/goodix_gm168_proto.h"
 +#include "../goodixgm168/goodix_gm168_tls.h"
 +#include "goodix_gm168_pp.h"
++#include "goodix_gm168_enroll.h"
 +#include "sigfm_engine.h"
 +
 +#include <gusb.h>
@@ -574,6 +1436,22 @@ index 0000000..0917692
 +#define GM168_WAIT_LIFT_MAX_REARMS      1
 +#define GM168_WAIT_LIFT_POLL_MS         300
 +
++/* Consecutive quiet wait-for-touch polls before re-running the re-arm chain
++ * (self-healing when detection was left disarmed; see press_poll_cb). */
++#define GM168_POLL_REARM_AFTER          5
++
++/*
++ * There is deliberately NO lift barrier blocking between enrollment touches
++ * (research/39 iterations 3-7): this sensor's finger-detect events cannot
++ * delimit physical contacts (phantom event storms survive 0x32-only
++ * re-arms, full re-arm chains AND session resets, and scans in that state
++ * return latched finger-level frames), and blocking traps users who obey
++ * fprintd's "remove and retry" prompt by pressing again. One physical
++ * contact = at most one touch is enforced by CONTENT instead: the policy's
++ * hard same-contact bound rejects re-captures of the same contact
++ * unconditionally (goodix_gm168_enroll.h).
++ */
++
 +/* Wall-clock ceilings, identical to the capture driver. */
 +#define GM168_INIT_DEADLINE_MS          10000
 +#define GM168_CAPTURE_DEADLINE_MS       2000
@@ -599,8 +1477,9 @@ index 0000000..0917692
 +#define GM168_SIGFM_FRAMES_PER_PRESS_VERIFY  8
 +#define GM168_SIGFM_FRAME_DELAY_MS           300
 +
-+/* Give up if this many presses in a row produce no SIFT keypoints at all. */
-+#define GM168_SIGFM_MAX_EMPTY_PRESSES   5
++/* Enrollment touch acceptance and template validation live in the quality
++ * policy (goodix_gm168_enroll.c); its budgets replace the old
++ * MAX_EMPTY_PRESSES counter. */
 +
 +#define GM168_PSK_DIR_ENV       "FP_GOODIX_GM168_DIR"
 +#define GM168_PSK_DIR_DEFAULT   "/etc/goodix-gm168"
@@ -643,10 +1522,45 @@ index 0000000..0917692
 +static int
 +op_tgate (void) { return env_int ("GM168_TGATE", GM168_SIGFM_TGATE); }
 +static int
-+op_tadapt (void) { return env_int ("GM168_TADAPT", GM168_SIGFM_TADAPT); }
++op_tadapt (void)
++{
++  /*
++   * Learning must never be easier than matching: a press that cannot unlock
++   * must never teach the gallery. Enforced here rather than trusted to the
++   * environment because the two knobs can be set independently — hardware
++   * iteration 2 (research/38 §15c) raised GM168_TVERIFY via env while
++   * TADAPT stayed at its compiled default, a sub-threshold impostor press
++   * (score 223 < T=1000) was learned, and the SAME still-down contact then
++   * matched its own just-learned template at the next attempt.
++   */
++  return MAX (env_int ("GM168_TADAPT", GM168_SIGFM_TADAPT), op_tverify ());
++}
 +static int
 +op_tredundant (void) { return env_int ("GM168_TREDUNDANT",
 +                                       GM168_SIGFM_ADAPT_REDUNDANT); }
++
++/*
++ * Fusion channel (research/39 P2), OFF unless both knobs are set: a verify
++ * press whose sigfm score lands in [GM168_TFUSE_SIG, TVERIFY) is confirmed
++ * by a second, independent geometric check — RANSAC rigid-transform inliers
++ * over the same SIFT features (gm168_sigfm_ransac_inliers) — and accepted
++ * when the inlier count reaches GM168_TFUSE_INL. Offline (cross-sitting
++ * genuine, 388-impostor panel): sigfm alone 40% GAR at measured FAR 0;
++ * fused 65% at the same 0 false accepts. Calibrated through this exact
++ * engine path: recommended enabling values TFUSE_SIG=500, TFUSE_INL=9 at
++ * the deployed operating point (worst joint impostor (366, 13) sits at 73%
++ * of the box on its strongest axis). The sigfm floor is load-bearing:
++ * impostors reach genuine-median inlier counts, but never together with a
++ * sigfm score near the floor.
++ * Fusion-accepted presses TEACH the adaptive gallery like any other
++ * unlocking press (the research/38 §15c invariant is "cannot unlock ->
++ * cannot teach", and a fusion accept unlocks): the near-miss band is the
++ * user's habitual placement zone, exactly what the gallery needs to cover.
++ */
++static int
++op_tfuse_sig (void) { return env_int ("GM168_TFUSE_SIG", 0); }
++static int
++op_tfuse_inl (void) { return env_int ("GM168_TFUSE_INL", 0); }
 +static int
 +op_adapt_max (void) { return env_int ("GM168_ADAPT_MAX",
 +                                      GM168_SIGFM_ADAPT_MAX); }
@@ -797,6 +1711,7 @@ index 0000000..0917692
 +  PRESS_NUM_STATES
 +};
 +
++
 +struct _FpiDeviceGoodixGm168Sigfm
 +{
 +  FpDevice        parent;
@@ -815,6 +1730,8 @@ index 0000000..0917692
 +  int             tls_retry;
 +  int             ack_retry;
 +  int             capture_rx_timeouts;
++  /* Consecutive quiet wait-for-touch polls (re-arm when it accumulates). */
++  int             poll_timeouts;
 +  int             init_attempts;
 +
 +  gboolean        device_removed;
@@ -850,10 +1767,15 @@ index 0000000..0917692
 +  int             lift_rearm_count;
 +  gboolean        lift_rearm_only;
 +
-+  /* Enrollment in progress. */
-+  SigfmPress     *presses[GM168_SIGFM_NR_ENROLL];
-+  int             nr_presses;
-+  int             empty_presses;
++  /* Enrollment in progress: the quality policy owns the accepted presses
++   * (goodix_gm168_enroll.h). */
++  Gm168Enroll    *enroll;
++  /* The touch verdict is computed and reported the moment the capture
++   * window ends (the finger may still be down, so feedback is immediate),
++   * but acted on only after the lift barrier confirms the contact ended:
++   * one physical contact, one enrollment attempt. */
++  int             enroll_outcome;
++  GError         *enroll_error;
 +
 +  /* Verification in progress. */
 +  SigfmGallery   *gallery;
@@ -868,7 +1790,16 @@ index 0000000..0917692
 +G_DEFINE_TYPE (FpiDeviceGoodixGm168Sigfm, fpi_device_goodixgm168sigfm,
 +               FP_TYPE_DEVICE)
 +
++enum enroll_outcome {
++  ENROLL_OUTCOME_NONE = 0,
++  ENROLL_OUTCOME_CONTINUE,   /* capture another touch */
++  ENROLL_OUTCOME_DONE,       /* template validated: serialize and complete */
++  ENROLL_OUTCOME_FAILED,     /* complete the enrollment with enroll_error */
++};
++
 +static void start_press (FpiDeviceGoodixGm168Sigfm *self);
++static void enroll_evaluate_press (FpiDeviceGoodixGm168Sigfm *self);
++static int enroll_visible_stage (const Gm168Enroll *enroll);
 +static void op_fail (FpiDeviceGoodixGm168Sigfm *self,
 +                     GError                    *error);
 +static int adapt_append (const char   *sha_hex,
@@ -1904,7 +2835,14 @@ index 0000000..0917692
 +          GUsbDevice *usb = fpi_device_get_usb_device (device);
 +
 +          fp_warn ("initialisation failed, retrying once: %s", error->message);
-+          g_error_free (error);
++          /* g_clear_error, NOT g_error_free: the latter frees the GError but
++           * leaves `error` dangling (non-NULL), and the reset+reclaim below
++           * reuses &error as an out-param. g_usb_device_claim_interface then
++           * trips its `*error == NULL` precondition and op_fail reports the
++           * freed error (use-after-free) -> SIGSEGV. This path only runs on
++           * the once-after-another-OS bad-record-mac retry, so it escaped all
++           * testing until a real dual-boot exposed it. */
++          g_clear_error (&error);
 +
 +          g_usb_device_release_interface (usb, GOODIX_GM168_INTERFACE, 0, NULL);
 +          g_usb_device_reset (usb, NULL);
@@ -2032,7 +2970,24 @@ index 0000000..0917692
 +      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
 +        {
 +          g_error_free (error);
-+          fpi_ssm_jump_to_state (transfer->ssm, PRESS_POLL);
++
++          /* An armed sensor fires the moment a finger lands, so a quiet
++           * window is normally just "no finger yet". But detection can also
++           * have been left DISARMED — the lift event itself consumes the
++           * arm (hardware iteration 1, research/38: enrollment stalled at
++           * touch 12 exactly this way). A timed-out read proves no event is
++           * pending, so re-arming is always safe: run the re-arm chain
++           * periodically to make waiting for a touch self-healing. */
++          if (++self->poll_timeouts >= GM168_POLL_REARM_AFTER)
++            {
++              self->poll_timeouts = 0;
++              fp_dbg ("no touch event for a while, re-arming finger detection");
++              fpi_ssm_jump_to_state (transfer->ssm, PRESS_RECOVER_34_1);
++            }
++          else
++            {
++              fpi_ssm_jump_to_state (transfer->ssm, PRESS_POLL);
++            }
 +          return;
 +        }
 +
@@ -2042,6 +2997,7 @@ index 0000000..0917692
 +
 +  if (buffer_has_touch (transfer->buffer, transfer->actual_length))
 +    {
++      self->poll_timeouts = 0;
 +      fp_dbg ("finger detected");
 +      fpi_device_report_finger_status_changes (device,
 +                                               FP_FINGER_STATUS_PRESENT,
@@ -2129,7 +3085,7 @@ index 0000000..0917692
 +      if (!self->lift_consumed_touch)
 +        {
 +          fp_dbg ("finger lifted");
-+          fpi_ssm_next_state (transfer->ssm);
++          fpi_ssm_mark_completed (transfer->ssm);
 +          return;
 +        }
 +
@@ -2165,10 +3121,18 @@ index 0000000..0917692
 +           transfer->buffer[0] == GOODIX_GM168_PKT_CMD &&
 +           transfer->buffer[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP)
 +    {
-+      /* A finger-detect packet with a non-touch status is an explicit lift. */
-+      fp_dbg ("finger lifted, status 0x%02x",
++      /* A finger-detect packet with a non-touch status is an explicit lift.
++       * That packet IS the armed detection firing, so detection is now
++       * spent: re-arm once and only then finish, or the next press would
++       * wait forever for a touch event that can never come (hardware
++       * iteration 1, research/38: enrollment stalled at touch 12 exactly
++       * this way once the enroll lift barrier started spending the whole
++       * contact in this wait). */
++      fp_dbg ("finger lifted, status 0x%02x; re-arming before finishing",
 +              transfer->buffer[GOODIX_GM168_TOUCH_STATUS_OFF]);
-+      fpi_ssm_next_state (transfer->ssm);
++      self->lift_consumed_touch = FALSE;
++      self->lift_rearm_only = TRUE;
++      fpi_ssm_jump_to_state (transfer->ssm, PRESS_REARM_32);
 +      return;
 +    }
 +
@@ -2426,6 +3390,14 @@ index 0000000..0917692
 +
 +    /* --- re-arm detection and wait for the lift --- */
 +    case PRESS_REARM_34_1:
++      /* For enrollment, the capture window for this physical contact is
++       * over: judge the touch and give the user immediate accept/reject
++       * feedback while the finger may still be down. The OUTCOME is acted
++       * on in press_completed; a held finger's re-capture is rejected by
++       * the policy's hard same-contact bound, never counted again. */
++      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_ENROLL &&
++          self->cur_press != NULL)
++        enroll_evaluate_press (self);
 +      ssm_deadline_set (self, GM168_REARM_DEADLINE_MS);
 +      send_cmd (ssm, device, GOODIX_GM168_CMD_FDT_REARM, goodix_gm168_fdt_rearm,
 +                goodix_gm168_fdt_rearm_len);
@@ -2469,8 +3441,9 @@ index 0000000..0917692
 +      if (self->lift_rearm_only)
 +        {
 +          /* Detection has just been re-armed and there is nothing left to
-+           * wait for. */
-+          fpi_ssm_next_state (ssm);
++           * wait for. (WAIT_LIFT is no longer the machine's last state, so
++           * complete explicitly rather than falling through.) */
++          fpi_ssm_mark_completed (ssm);
 +        }
 +      else
 +        {
@@ -2494,9 +3467,30 @@ index 0000000..0917692
 +static void
 +free_enroll_presses (FpiDeviceGoodixGm168Sigfm *self)
 +{
-+  for (int i = 0; i < self->nr_presses; i++)
-+    g_clear_pointer (&self->presses[i], gm168_sigfm_press_free);
-+  self->nr_presses = 0;
++  g_clear_pointer (&self->enroll, gm168_enroll_free);
++}
++
++/* The production defaults (measured in research/38) with GM168_ENROLL_*
++ * environment overrides for development, mirroring the GM168_T* knobs. */
++static void
++enroll_params_from_env (Gm168EnrollParams *p)
++{
++  gm168_enroll_params_init (p, op_tgate (), op_tverify ());
++
++  p->min_frames = env_int ("GM168_ENROLL_MIN_FRAMES", p->min_frames);
++  p->min_keypoints = env_int ("GM168_ENROLL_MIN_KEYPOINTS", p->min_keypoints);
++  p->min_loo = env_int ("GM168_ENROLL_MIN_LOO", p->min_loo);
++  p->redundant = env_int ("GM168_ENROLL_TREDUNDANT", p->redundant);
++  p->hard_redundant = env_int ("GM168_ENROLL_THARD", p->hard_redundant);
++  p->max_redundant_rejects = env_int ("GM168_ENROLL_MAX_REDUNDANT_REJECTS",
++                                      p->max_redundant_rejects);
++  p->max_attempts = env_int ("GM168_ENROLL_MAX_ATTEMPTS", p->max_attempts);
++  p->max_presses = env_int ("GM168_ENROLL_MAX_PRESSES", p->max_presses);
++  p->max_consec_rejects = env_int ("GM168_ENROLL_MAX_CONSEC_REJECTS",
++                                   p->max_consec_rejects);
++  p->rehearse_k = env_int ("GM168_ENROLL_REHEARSE", p->rehearse_k);
++  p->rehearse_max_appends = env_int ("GM168_ENROLL_REHEARSE_MAX_APPENDS",
++                                     p->rehearse_max_appends);
 +}
 +
 +/*
@@ -2514,6 +3508,8 @@ index 0000000..0917692
 +  g_clear_pointer (&self->cur_press, gm168_sigfm_press_free);
 +  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
 +  g_clear_pointer (&self->gallery_sha, g_free);
++  g_clear_error (&self->enroll_error);
++  self->enroll_outcome = ENROLL_OUTCOME_NONE;
 +  free_enroll_presses (self);
 +
 +  switch (fpi_device_get_current_action (device))
@@ -2558,65 +3554,44 @@ index 0000000..0917692
 +    }
 +}
 +
++/*
++ * Stage reporting during quality-gated enrollment: a rejected touch reports
++ * a retry error and never advances the stage count, and the LAST stage is
++ * reserved for the final template validation — visible progress is capped at
++ * nr_enroll_stages - 1 until the leave-one-out validation passes, then the
++ * final stage and enroll-completed are reported together. So fprintd's
++ * "N of M" display stays truthful: M is only reached by a validated template.
++ */
++static int
++enroll_visible_stage (const Gm168Enroll *enroll)
++{
++  return MIN (gm168_enroll_accepted (enroll), GM168_SIGFM_NR_ENROLL - 1);
++}
++
 +static void
-+enroll_press_done (FpiDeviceGoodixGm168Sigfm *self,
-+                   SigfmPress                *press)
++enroll_finish_valid (FpiDeviceGoodixGm168Sigfm *self)
 +{
 +  FpDevice *device = FP_DEVICE (self);
 +  g_autofree uint8_t *blob = NULL;
 +  size_t blob_len = 0;
-+  int cluster = 0;
 +  FpPrint *print = NULL;
++  Gm168EnrollStats stats = { 0 };
 +
-+  if (gm168_sigfm_press_keypoints (press) <= 0)
++  gm168_enroll_validate (self->enroll, &stats);
++
++  if (gm168_enroll_serialize (self->enroll, &blob, &blob_len) != 0)
 +    {
-+      gm168_sigfm_press_free (press);
-+
-+      if (++self->empty_presses > GM168_SIGFM_MAX_EMPTY_PRESSES)
-+        {
-+          op_fail (self,
-+                   fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-+                                             "no fingerprint features detected in %d presses",
-+                                             GM168_SIGFM_MAX_EMPTY_PRESSES));
-+          return;
-+        }
-+
-+      fpi_device_enroll_progress (device, self->nr_presses, NULL,
-+                                  fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
-+      start_press (self);
++      op_fail (self,
++               fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                         "could not serialize the enrollment template"));
 +      return;
 +    }
 +
-+  self->empty_presses = 0;
-+  self->presses[self->nr_presses++] = press;
-+  fpi_device_enroll_progress (device, self->nr_presses, NULL, NULL);
-+
-+  if (self->nr_presses < GM168_SIGFM_NR_ENROLL)
-+    {
-+      start_press (self);
-+      return;
-+    }
-+
-+  /* All presses captured: run the research/34 quality gate. */
-+  if (gm168_sigfm_enroll (self->presses, self->nr_presses,
-+                          op_tgate (), GM168_SIGFM_MIN_ENROLL,
-+                          &blob, &blob_len, &cluster) != 0)
-+    {
-+      fp_info ("enrollment refused: self-consistent cluster %d < %d",
-+               cluster, GM168_SIGFM_MIN_ENROLL);
-+      free_enroll_presses (self);
-+      fpi_device_enroll_complete (device, NULL,
-+                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-+                                                            "this finger is not consistent enough on this "
-+                                                            "sensor (%d of %d presses agree, %d needed); "
-+                                                            "enrol a different finger",
-+                                                            cluster, GM168_SIGFM_NR_ENROLL,
-+                                                            GM168_SIGFM_MIN_ENROLL));
-+      return;
-+    }
-+
-+  fp_info ("enrolled a %d-press self-consistent cluster (%zu-byte template)",
-+           cluster, blob_len);
++  fp_info ("enrollment validated: %d presses, cluster %d, LOO pass %d "
++           "(min %d median %d max %d) at T=%d; %zu-byte template",
++           gm168_enroll_accepted (self->enroll), stats.cluster,
++           stats.loo_pass, stats.loo_min, stats.loo_median, stats.loo_max,
++           op_tverify (), blob_len);
 +  free_enroll_presses (self);
 +
 +  fpi_device_get_enroll_data (device, &print);
@@ -2627,6 +3602,279 @@ index 0000000..0917692
 +                NULL);
 +
 +  fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++}
++
++/*
++ * Judge the just-captured touch and report the stage/retry feedback
++ * immediately (the finger may still be on the sensor). The resulting
++ * outcome (continue / done / failed) is stored and only acted on in
++ * press_completed, after the lift barrier — so however long the contact
++ * lasts, it contributes at most this one enrollment attempt.
++ */
++static void
++enroll_evaluate_press (FpiDeviceGoodixGm168Sigfm *self)
++{
++  FpDevice *device = FP_DEVICE (self);
++  SigfmPress *press = g_steal_pointer (&self->cur_press);
++  Gm168EnrollTouch verdict;
++  GError *retry = NULL;
++
++  self->enroll_outcome = ENROLL_OUTCOME_CONTINUE;
++  g_clear_error (&self->enroll_error);
++
++  verdict = gm168_enroll_touch (self->enroll, press);
++
++  switch (verdict)
++    {
++    case GM168_ENROLL_TOUCH_ACCEPT:
++    case GM168_ENROLL_TOUCH_ACCEPT_EXTRA:
++      /* The policy owns the press now. */
++      fp_info ("enroll touch %d ACCEPTED (%d of %d): %d frames, %d keypoints, "
++               "best pair %d",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_accepted (self->enroll), GM168_SIGFM_NR_ENROLL,
++               gm168_sigfm_press_frames (press),
++               gm168_sigfm_press_keypoints (press),
++               gm168_enroll_last_best_pair (self->enroll));
++      break;
++
++    case GM168_ENROLL_TOUCH_REJECT_EMPTY:
++      fp_info ("enroll touch %d rejected: no features",
++               gm168_enroll_attempts (self->enroll));
++      retry = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
++      break;
++
++    case GM168_ENROLL_TOUCH_REJECT_FRAMES:
++      fp_info ("enroll touch %d rejected: finger present in only %d frame(s)",
++               gm168_enroll_attempts (self->enroll),
++               gm168_sigfm_press_frames (press));
++      retry = fpi_device_retry_new_msg (FP_DEVICE_RETRY_TOO_SHORT,
++                                        "touch too brief, keep the finger on the sensor");
++      break;
++
++    case GM168_ENROLL_TOUCH_REJECT_KEYPOINTS:
++      fp_info ("enroll touch %d rejected: only %d keypoints (partial contact)",
++               gm168_enroll_attempts (self->enroll),
++               gm168_sigfm_press_keypoints (press));
++      retry = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
++      break;
++
++    case GM168_ENROLL_TOUCH_REJECT_REDUNDANT:
++      fp_info ("enroll touch %d rejected: near-duplicate of an accepted touch "
++               "(best pair %d); asking for a different spot",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_last_best_pair (self->enroll));
++      retry = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++                                        "this spot is already covered — place a "
++                                        "slightly different part of the finger");
++      break;
++
++    case GM168_ENROLL_TOUCH_REHEARSAL_PASS:
++      /* The policy owns the press on every REHEARSAL_* verdict. */
++      fp_info ("rehearsal touch %d verified (score %d >= %d): %d of %d "
++               "consecutive passes",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_last_score (self->enroll), op_tverify (),
++               gm168_enroll_rehearsal_passes (self->enroll),
++               gm168_enroll_params (self->enroll)->rehearse_k);
++      if (gm168_enroll_rehearsal_done (self->enroll))
++        {
++          fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL,
++                                      NULL);
++          self->enroll_outcome = ENROLL_OUTCOME_DONE;
++          return;
++        }
++      fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                                  NULL,
++                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                                            "recognised — press again as you would at login"));
++      return;
++
++    case GM168_ENROLL_TOUCH_REHEARSAL_REPEAT:
++      fp_info ("rehearsal touch %d verified (score %d) but repeats the "
++               "previous touch's placement — not counted",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_last_score (self->enroll));
++      fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                                  NULL,
++                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++                                                            "recognised again — lift your hand fully away, then press once more as you would at login"));
++      return;
++
++    case GM168_ENROLL_TOUCH_REHEARSAL_LEARN:
++      /* The policy owns the press now (it joined the gallery). */
++      fp_info ("rehearsal touch %d learned (score %d < %d): gallery %d "
++               "presses, %d learned in rehearsal",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_last_score (self->enroll), op_tverify (),
++               gm168_enroll_accepted (self->enroll),
++               gm168_enroll_rehearsal_appends (self->enroll));
++      if (gm168_enroll_rehearsal_done (self->enroll))
++        {
++          /* Learn capacity exhausted: complete best-effort. */
++          fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL,
++                                      NULL);
++          self->enroll_outcome = ENROLL_OUTCOME_DONE;
++          return;
++        }
++      fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                                  NULL,
++                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                                            "learned this placement — press again as you would at login"));
++      return;
++
++    case GM168_ENROLL_TOUCH_REHEARSAL_FULL:
++      fp_info ("rehearsal touch %d below threshold (score %d) with no learn "
++               "capacity left; completing best-effort",
++               gm168_enroll_attempts (self->enroll),
++               gm168_enroll_last_score (self->enroll));
++      fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL, NULL);
++      self->enroll_outcome = ENROLL_OUTCOME_DONE;
++      return;
++
++    case GM168_ENROLL_TOUCH_FAIL_CONSEC:
++      gm168_sigfm_press_free (press);
++      if (gm168_enroll_rehearsing (self->enroll))
++        {
++          /* The base template is already validated; a run of unusable
++           * rehearsal touches must not fail the enrollment. */
++          fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL,
++                                      NULL);
++          self->enroll_outcome = ENROLL_OUTCOME_DONE;
++          return;
++        }
++      self->enroll_outcome = ENROLL_OUTCOME_FAILED;
++      self->enroll_error =
++        fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                  "too many unusable touches in a row; clean the "
++                                  "sensor and the finger, then enrol again");
++      return;
++
++    case GM168_ENROLL_TOUCH_FAIL_ATTEMPTS:
++    default:
++      gm168_sigfm_press_free (press);
++      if (gm168_enroll_rehearsing (self->enroll))
++        {
++          fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL,
++                                      NULL);
++          self->enroll_outcome = ENROLL_OUTCOME_DONE;
++          return;
++        }
++      self->enroll_outcome = ENROLL_OUTCOME_FAILED;
++      self->enroll_error =
++        fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                  "enrollment did not reach sufficient quality in %d "
++                                  "touches; try a different finger",
++                                  gm168_enroll_attempts (self->enroll));
++      return;
++    }
++
++  if (retry != NULL)
++    {
++      gm168_sigfm_press_free (press);
++      fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                                  NULL, retry);
++      if (!gm168_enroll_can_continue (self->enroll))
++        {
++          if (gm168_enroll_rehearsing (self->enroll))
++            {
++              /* Budgets ran out during rehearsal: the validated base
++               * template stands, complete best-effort. */
++              fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL,
++                                          NULL, NULL);
++              self->enroll_outcome = ENROLL_OUTCOME_DONE;
++              return;
++            }
++          self->enroll_outcome = ENROLL_OUTCOME_FAILED;
++          self->enroll_error =
++            fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                      "too many low-quality touches; enrol again, "
++                                      "placing the finger flat and centrally");
++        }
++      return;
++    }
++
++  if (gm168_enroll_have_target (self->enroll))
++    {
++      /* Enough accepted touches: validate the template (cluster gate at
++       * TGATE, research/34, plus leave-one-out at the production TVERIFY,
++       * research/38). On failure keep collecting touches within the budget
++       * instead of enrolling a template that cannot verify. */
++      Gm168EnrollStats stats;
++      const Gm168EnrollParams *ep = gm168_enroll_params (self->enroll);
++
++      if (gm168_enroll_validate (self->enroll, &stats))
++        {
++          if (ep->rehearse_k > 0 && !gm168_enroll_rehearsing (self->enroll))
++            {
++              /* research/41b: the template is valid, but validity against
++               * the enrollment ritual says little about the user's natural
++               * login presses (research/39 measured 6% minutes later).
++               * Rehearse: verify casual presses against the gallery and
++               * learn the ones it does not cover, before completing. */
++              gm168_enroll_start_rehearsal (self->enroll);
++              fp_info ("enrollment validated (cluster %d); starting rehearsal "
++                       "(%d consecutive passes to finish, up to %d placements "
++                       "to learn)",
++                       stats.cluster, ep->rehearse_k,
++                       ep->rehearse_max_appends);
++              fpi_device_enroll_progress (device,
++                                          enroll_visible_stage (self->enroll),
++                                          NULL,
++                                          fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                                                    "template ready — now press as you would at login to confirm it"));
++              return;
++            }
++
++          /* The final stage was reserved for exactly this moment. */
++          fpi_device_enroll_progress (device, GM168_SIGFM_NR_ENROLL, NULL,
++                                      NULL);
++          self->enroll_outcome = ENROLL_OUTCOME_DONE;
++          return;
++        }
++
++      fp_info ("enrollment not yet valid: cluster %d (need %d), LOO pass %d "
++               "(need %d) at T=%d; %s",
++               stats.cluster, ep->min_enroll, stats.loo_pass,
++               ep->min_loo, op_tverify (),
++               gm168_enroll_can_continue (self->enroll)
++               ? "asking for additional touches" : "budget exhausted");
++
++      if (!gm168_enroll_can_continue (self->enroll))
++        {
++          self->enroll_outcome = ENROLL_OUTCOME_FAILED;
++          self->enroll_error =
++            fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                      "enrollment quality insufficient (largest consistent "
++                                      "cluster %d of %d touches, %d needed; LOO pass %d): "
++                                      "this finger does not read consistently enough on "
++                                      "this sensor; enrol again with flat, central "
++                                      "placement, or use a different finger",
++                                      stats.cluster,
++                                      gm168_enroll_accepted (self->enroll),
++                                      ep->min_enroll, stats.loo_pass);
++          return;
++        }
++
++      fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                                  NULL,
++                                  fpi_device_retry_new_msg (FP_DEVICE_RETRY_GENERAL,
++                                                            "additional touches needed to reach a reliable template"));
++      return;
++    }
++
++  fpi_device_enroll_progress (device, enroll_visible_stage (self->enroll),
++                              NULL, NULL);
++
++  if (!gm168_enroll_can_continue (self->enroll))
++    {
++      self->enroll_outcome = ENROLL_OUTCOME_FAILED;
++      self->enroll_error =
++        fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                  "enrollment did not reach sufficient quality in %d "
++                                  "touches; try a different finger",
++                                  gm168_enroll_attempts (self->enroll));
++    }
 +}
 +
 +static void
@@ -2659,49 +3907,86 @@ index 0000000..0917692
 +  score = self->press_score;
 +
 +  /*
-+   * Learn from confident matches (see the GM168_SIGFM_TADAPT block comment):
-+   * far above the impostor ceiling yet not a near-duplicate of the gallery —
-+   * a genuinely new placement worth remembering for future sittings.
++   * Fusion channel (see op_tfuse_sig): a near-miss press is confirmed or
++   * refuted by the independent RANSAC-inlier check on the same features.
++   * Only runs when enabled and only for the [TFUSE_SIG, TVERIFY) band, so
++   * clear matches and clear rejects pay nothing.
 +   */
-+  if (score >= op_tadapt () && score < op_tredundant () &&
-+      self->gallery_sha != NULL)
-+    {
-+      int tlen = 0;
-+      uint8_t *tmpl = gm168_sigfm_press_serialize_rep (press, &tlen);
++  {
++    gboolean match = score >= op_tverify ();
++    gboolean fused = FALSE;
 +
-+      if (tmpl != NULL)
-+        {
-+          int n = adapt_append (self->gallery_sha, tmpl, (guint32) tlen);
++    if (!match && !self->verify_reported &&
++        op_tfuse_sig () > 0 && op_tfuse_inl () > 0 &&
++        score >= op_tfuse_sig ())
++      {
++        int inl = gm168_sigfm_ransac_inliers (self->gallery, press);
 +
-+          if (n >= 0)
-+            fp_info ("learned a new placement (score %d): adaptive gallery %d/%d",
-+                     score, n, op_adapt_max ());
-+          free (tmpl);
-+        }
-+    }
++        if (inl >= op_tfuse_inl ())
++          {
++            match = TRUE;
++            fused = TRUE;
++            fp_info ("fusion accept: sigfm %d in [%d, %d) confirmed by "
++                     "%d RANSAC inliers (>= %d)",
++                     score, op_tfuse_sig (), op_tverify (), inl,
++                     op_tfuse_inl ());
++          }
++        else
++          {
++            fp_info ("fusion check: sigfm %d in band, only %d inliers (< %d)",
++                     score, inl, op_tfuse_inl ());
++          }
++      }
 +
-+  gm168_sigfm_press_free (press);
-+  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
-+  g_clear_pointer (&self->gallery_sha, g_free);
++    /*
++     * Learn from presses that UNLOCK (research/38 §15c invariant: a press
++     * that cannot unlock can never teach — and no more than that): either
++     * a sigfm score at TADAPT (clamped >= TVERIFY) or a fusion accept,
++     * whose bar an impostor would equally have to defeat (0/388 offline,
++     * clean live). Near-duplicates of the gallery teach nothing and are
++     * skipped. Learning on fusion accepts matters: the near-miss band IS
++     * the user's habitual placement zone, so it is exactly what the
++     * adaptive gallery needs to cover.
++     */
++    if (((score >= op_tadapt ()) || fused) && score < op_tredundant () &&
++        self->gallery_sha != NULL)
++      {
++        int tlen = 0;
++        uint8_t *tmpl = gm168_sigfm_press_serialize_rep (press, &tlen);
 +
-+  if (self->verify_reported)
-+    {
-+      fp_info ("verify score %d against threshold %d: MATCH (already reported "
-+               "on early exit)", score, op_tverify ());
-+    }
-+  else
-+    {
-+      fp_info ("verify score %d against threshold %d: %s (reporting %s)",
-+               score, op_tverify (),
-+               score >= op_tverify () ? "MATCH" : "NO MATCH",
-+               score >= op_tverify ()
-+               ? "FPI_MATCH_SUCCESS" : "FPI_MATCH_FAIL");
++        if (tmpl != NULL)
++          {
++            int n = adapt_append (self->gallery_sha, tmpl, (guint32) tlen);
 +
-+      fpi_device_verify_report (device,
-+                                score >= op_tverify ()
-+                                ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
-+                                NULL, NULL);
-+    }
++            if (n >= 0)
++              fp_info ("learned a new placement (score %d%s): adaptive "
++                       "gallery %d/%d", score, fused ? ", fusion" : "",
++                       n, op_adapt_max ());
++            free (tmpl);
++          }
++      }
++
++    gm168_sigfm_press_free (press);
++    g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
++    g_clear_pointer (&self->gallery_sha, g_free);
++
++    if (self->verify_reported)
++      {
++        fp_info ("verify score %d against threshold %d: MATCH (already reported "
++                 "on early exit)", score, op_tverify ());
++      }
++    else
++      {
++        fp_info ("verify score %d against threshold %d: %s (reporting %s)",
++                 score, op_tverify (),
++                 match ? "MATCH" : "NO MATCH",
++                 match ? "FPI_MATCH_SUCCESS" : "FPI_MATCH_FAIL");
++
++        fpi_device_verify_report (device,
++                                  match ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
++                                  NULL, NULL);
++      }
++  }
 +  fpi_device_verify_complete (device, NULL);
 +}
 +
@@ -2951,7 +4236,33 @@ index 0000000..0917692
 +  switch (fpi_device_get_current_action (device))
 +    {
 +    case FPI_DEVICE_ACTION_ENROLL:
-+      enroll_press_done (self, press);
++      /* The touch was judged and reported in enroll_evaluate_press when its
++       * capture window ended; the press machine has since confirmed the
++       * finger lift, so the next touch — if one is needed — is guaranteed
++       * to be a new physical contact. */
++      g_warn_if_fail (press == NULL);
++      g_clear_pointer (&press, gm168_sigfm_press_free);
++
++      switch (self->enroll_outcome)
++        {
++        case ENROLL_OUTCOME_DONE:
++          enroll_finish_valid (self);
++          break;
++
++        case ENROLL_OUTCOME_FAILED:
++          op_fail (self, g_steal_pointer (&self->enroll_error));
++          break;
++
++        case ENROLL_OUTCOME_CONTINUE:
++          start_press (self);
++          break;
++
++        default:
++          op_fail (self,
++                   fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                             "enrollment press completed without a verdict"));
++          break;
++        }
 +      break;
 +
 +    case FPI_DEVICE_ACTION_VERIFY:
@@ -3005,6 +4316,7 @@ index 0000000..0917692
 +  self->verify_reported = FALSE;
 +  self->ack_retry = 0;
 +  self->capture_rx_timeouts = 0;
++  self->poll_timeouts = 0;
 +  self->lift_consumed_touch = FALSE;
 +  self->lift_rearm_count = 0;
 +  self->lift_rearm_only = FALSE;
@@ -3074,9 +4386,19 @@ index 0000000..0917692
 +dev_enroll (FpDevice *device)
 +{
 +  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++  Gm168EnrollParams params;
 +
 +  free_enroll_presses (self);
-+  self->empty_presses = 0;
++  g_clear_error (&self->enroll_error);
++  self->enroll_outcome = ENROLL_OUTCOME_NONE;
++  enroll_params_from_env (&params);
++  self->enroll = gm168_enroll_new (&params);
++  fp_info ("enroll policy: min_frames %d, min_keypoints %d, min_loo %d, "
++           "redundant %d, hard %d, max_attempts %d, max_presses %d, "
++           "tgate %d, tverify %d",
++           params.min_frames, params.min_keypoints, params.min_loo,
++           params.redundant, params.hard_redundant, params.max_attempts,
++           params.max_presses, params.tgate, params.tverify);
 +  self->init_attempts = 0;
 +
 +  start_press (self);
@@ -3160,6 +4482,7 @@ index 0000000..0917692
 +  g_clear_pointer (&self->cur_press, gm168_sigfm_press_free);
 +  g_clear_pointer (&self->gallery, gm168_sigfm_gallery_free);
 +  g_clear_pointer (&self->gallery_sha, g_free);
++  g_clear_error (&self->enroll_error);
 +  free_enroll_presses (self);
 +
 +  G_OBJECT_CLASS (fpi_device_goodixgm168sigfm_parent_class)->finalize (object);
@@ -3201,11 +4524,11 @@ index 0000000..0917692
 +
 +  fpi_device_class_auto_initialize_features (dev_class);
 +}
-diff --git a/libfprint/drivers/goodixgm168sigfm/img-info.hpp b/libfprint/drivers/goodixgm168sigfm/img-info.hpp
+diff --git c/libfprint/drivers/goodixgm168sigfm/img-info.hpp w/libfprint/drivers/goodixgm168sigfm/img-info.hpp
 new file mode 100644
 index 0000000..bf270ec
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/img-info.hpp
++++ w/libfprint/drivers/goodixgm168sigfm/img-info.hpp
 @@ -0,0 +1,10 @@
 +
 +#pragma once
@@ -3218,11 +4541,11 @@ index 0000000..bf270ec
 +    cv::Mat descriptors;
 +};
 \ No newline at end of file
-diff --git a/libfprint/drivers/goodixgm168sigfm/meson.build b/libfprint/drivers/goodixgm168sigfm/meson.build
+diff --git c/libfprint/drivers/goodixgm168sigfm/meson.build w/libfprint/drivers/goodixgm168sigfm/meson.build
 new file mode 100644
 index 0000000..f22d9ec
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/meson.build
++++ w/libfprint/drivers/goodixgm168sigfm/meson.build
 @@ -0,0 +1,25 @@
 +# Reference build fragment for the goodixgm168sigfm driver.
 +#
@@ -3249,11 +4572,11 @@ index 0000000..f22d9ec
 +                                  'opencv_features', 'opencv_flann'],
 +             required: false),
 +]
-diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm.cpp b/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
+diff --git c/libfprint/drivers/goodixgm168sigfm/sigfm.cpp w/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
 new file mode 100644
 index 0000000..5ad0965
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
++++ w/libfprint/drivers/goodixgm168sigfm/sigfm.cpp
 @@ -0,0 +1,221 @@
 +// SIGFM algorithm for libfprint
 +
@@ -3476,11 +4799,11 @@ index 0000000..5ad0965
 +}
 +
 +void sigfm_free_info(SigfmImgInfo* info) { delete info; }
-diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm.hpp b/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
+diff --git c/libfprint/drivers/goodixgm168sigfm/sigfm.hpp w/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
 new file mode 100644
 index 0000000..671a2b6
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
++++ w/libfprint/drivers/goodixgm168sigfm/sigfm.hpp
 @@ -0,0 +1,98 @@
 +// SIGFM algorithm for libfprint
 +
@@ -3580,12 +4903,12 @@ index 0000000..671a2b6
 +#ifdef __cplusplus
 +}
 +#endif
-diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
+diff --git c/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp w/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
 new file mode 100644
-index 0000000..1ad0382
+index 0000000..3998a5e
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
-@@ -0,0 +1,215 @@
++++ w/libfprint/drivers/goodixgm168sigfm/sigfm_engine.cpp
+@@ -0,0 +1,292 @@
 +/*
 + * SIGFM authentication engine implementation (see sigfm_engine.h).
 + *
@@ -3596,11 +4919,16 @@ index 0000000..1ad0382
 + */
 +#include "sigfm_engine.h"
 +#include "sigfm.hpp"
++#include "img-info.hpp"
++
++#include <opencv2/features2d.hpp>
++#include <opencv2/calib3d.hpp>
 +
 +#include <vector>
 +#include <algorithm>
 +#include <cstring>
 +#include <cstdlib>
++#include <cmath>
 +
 +struct SigfmPress {
 +    std::vector<SigfmImgInfo *> frames;   /* owned */
@@ -3633,6 +4961,12 @@ index 0000000..1ad0382
 +    return p ? (int) p->frames.size () : 0;
 +}
 +
++int gm168_sigfm_press_frame_keypoints (const SigfmPress *p, int idx)
++{
++    if (!p || idx < 0 || idx >= (int) p->frames.size ()) return -1;
++    return sigfm_keypoints_count (p->frames[idx]);
++}
++
 +void gm168_sigfm_press_free (SigfmPress *p)
 +{
 +    if (!p) return;
@@ -3658,6 +4992,14 @@ index 0000000..1ad0382
 +{
 +    std::vector<SigfmImgInfo *> ra { a->rep }, rb { b->rep };
 +    return std::max (score_press (a, rb), score_press (b, ra));
++}
++
++int gm168_sigfm_press_score_vs_rep (const SigfmPress *probe,
++                                    const SigfmPress *target)
++{
++    if (!probe || !target || !target->rep) return 0;
++    std::vector<SigfmImgInfo *> t { target->rep };
++    return score_press (probe, t);
 +}
 +
 +int gm168_sigfm_enroll (SigfmPress *const *presses, int n,
@@ -3698,6 +5040,14 @@ index 0000000..1ad0382
 +     * genuine 16/130 -> 29/130 at T=60 while the impostor panel stays
 +     * 0/1170 accepted (max score 41 < T).
 +     */
++    return gm168_sigfm_serialize_presses (presses, n, out_blob, out_len);
++}
++
++int gm168_sigfm_serialize_presses (SigfmPress *const *presses, int n,
++                                   uint8_t **out_blob, size_t *out_len)
++{
++    if (!presses || n <= 0 || !out_blob || !out_len) return -1;
++
 +    std::vector<std::pair<unsigned char *, int>> parts;
 +    size_t total = 4 + 4 + 4;                          /* magic + version + count */
 +    for (int i = 0; i < n; i++)
@@ -3709,6 +5059,7 @@ index 0000000..1ad0382
 +            parts.push_back ({ b, len });
 +            total += 4 + (size_t) len;
 +        }
++    if (parts.empty ()) return -1;
 +    uint8_t *blob = (uint8_t *) malloc (total); size_t off = 0;
 +    if (!blob) { for (auto &pr : parts) free (pr.first); return -1; }
 +    memcpy (blob + off, "SGFM", 4); off += 4;
@@ -3766,6 +5117,55 @@ index 0000000..1ad0382
 +    return score_press (probe, g->tmpl);
 +}
 +
++/* RANSAC similarity-transform inliers between two feature sets (see the
++ * header). Lowe ratio mirrors the matcher's SIGFM_DIST so both channels see
++ * the same candidate correspondences. */
++static int ransac_pair (const SigfmImgInfo *a, const SigfmImgInfo *b)
++{
++    static const double ratio = [] {
++        const char *v = getenv ("SIGFM_DIST");
++        return v ? atof (v) : 0.75;
++    } ();
++
++    if (a->descriptors.empty () || b->descriptors.empty ()) return 0;
++
++    cv::BFMatcher bf (cv::NORM_L2);
++    std::vector<std::vector<cv::DMatch>> knn;
++    bf.knnMatch (a->descriptors, b->descriptors, knn, 2);
++
++    std::vector<cv::Point2f> src, dst;
++    for (auto &m : knn)
++        if (m.size () == 2 && m[0].distance < ratio * m[1].distance)
++            {
++                src.push_back (a->keypoints[m[0].queryIdx].pt);
++                dst.push_back (b->keypoints[m[0].trainIdx].pt);
++            }
++    if ((int) src.size () < 4) return 0;
++
++    std::vector<uchar> inl;
++    cv::Mat M = cv::estimateAffinePartial2D (src, dst, inl, cv::RANSAC, 3.0);
++    if (M.empty ()) return 0;
++
++    /* Two presses of one finger differ by translation + slight rotation;
++     * a transform with implausible scale is a degenerate consensus. */
++    double sc = std::hypot (M.at<double> (0, 0), M.at<double> (0, 1));
++    if (sc < 0.75 || sc > 1.33) return 0;
++
++    int n = 0;
++    for (uchar v : inl) n += v != 0;
++    return n;
++}
++
++int gm168_sigfm_ransac_inliers (SigfmGallery *g, const SigfmPress *probe)
++{
++    if (!g || !probe) return -1;
++    int best = 0;
++    for (auto *pf : probe->frames)
++        for (auto *t : g->tmpl)
++            best = std::max (best, ransac_pair (pf, t));
++    return best;
++}
++
 +int gm168_sigfm_verify_last_frame (SigfmGallery *g, const SigfmPress *probe,
 +                                   int stop_at)
 +{
@@ -3801,12 +5201,12 @@ index 0000000..1ad0382
 +    g->tmpl.insert (g->tmpl.begin (), info);
 +    return 0;
 +}
-diff --git a/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
+diff --git c/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h w/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
 new file mode 100644
-index 0000000..ffb50c9
+index 0000000..71eb1d1
 --- /dev/null
-+++ b/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
-@@ -0,0 +1,79 @@
++++ w/libfprint/drivers/goodixgm168sigfm/sigfm_engine.h
+@@ -0,0 +1,117 @@
 +/*
 + * SIGFM authentication engine — C API for the goodixgm168sigfm libfprint driver.
 + *
@@ -3847,6 +5247,19 @@ index 0000000..ffb50c9
 +int         gm168_sigfm_press_keypoints (const SigfmPress *p);
 +/* Number of frames with extracted features in the press (diagnostics only). */
 +int         gm168_sigfm_press_frames (const SigfmPress *p);
++/* Keypoint count of frame @idx (0 <= idx < press_frames), or -1. */
++int         gm168_sigfm_press_frame_keypoints (const SigfmPress *p, int idx);
++/*
++ * Directed press score: best match of any of @probe's frames against
++ * @target's representative frame — exactly what the probe press would score
++ * at verify time if the gallery held only @target's rep. This is the building
++ * block for the enrollment policy's pairwise matrix (goodix_gm168_enroll.c):
++ * pair(i,j) = max(dir(i,j), dir(j,i)) reproduces the cluster edges of
++ * gm168_sigfm_enroll, and loo(i) = max over j!=i of dir(i,j) is press i's
++ * leave-one-out verify score against the rest of the enrollment.
++ */
++int         gm168_sigfm_press_score_vs_rep (const SigfmPress *probe,
++                                            const SigfmPress *target);
 +void        gm168_sigfm_press_free (SigfmPress *p);
 +
 +/*
@@ -3860,6 +5273,16 @@ index 0000000..ffb50c9
 +                         int tgate, int min_enroll,
 +                         uint8_t **out_blob, size_t *out_len, int *out_cluster);
 +
++/*
++ * Serialize every press with features into a gallery blob (the same SGFM
++ * format gm168_sigfm_enroll emits), with no cluster gate: the caller —
++ * the enrollment policy in goodix_gm168_enroll.c — has already decided the
++ * press set is enrollable. Returns 0 and *out_blob (caller frees with
++ * free()) on success, -1 on failure or if no press has features.
++ */
++int  gm168_sigfm_serialize_presses (SigfmPress *const *presses, int n,
++                                    uint8_t **out_blob, size_t *out_len);
++
 +/* Load a gallery blob produced by gm168_sigfm_enroll (NULL on bad blob). */
 +SigfmGallery *gm168_sigfm_gallery_load (const uint8_t *blob, size_t len);
 +/* Number of templates in a loaded gallery (diagnostics only). */
@@ -3868,6 +5291,21 @@ index 0000000..ffb50c9
 +
 +/* Score a probe press (best over its frames × gallery). >=0 score, <0 on error. */
 +int  gm168_sigfm_verify (SigfmGallery *g, const SigfmPress *probe);
++
++/*
++ * Second fusion channel (research/39 P2): the best RANSAC
++ * similarity-transform inlier count over probe frames × gallery templates,
++ * computed on the SAME SIFT features the sigfm score uses. sigfm's pairwise
++ * length/angle consistency counting collapses combinatorially on partial
++ * overlap and elastic skin deformation; a rigid-transform consensus degrades
++ * gracefully, so genuine presses in the near-miss sigfm band carry strong
++ * inlier support while impostors do not. Used by the driver ONLY as a
++ * confirmation channel for presses whose sigfm score lands in
++ * [GM168_TFUSE_SIG, TVERIFY) — never on its own (impostors reach inlier
++ * counts comparable to the genuine median; the sigfm floor is load-bearing).
++ * >=0 inliers, <0 on error.
++ */
++int  gm168_sigfm_ransac_inliers (SigfmGallery *g, const SigfmPress *probe);
 +/* Score only the most recently added frame against the gallery, for
 + * incremental (early-exit) verification. Stops scanning templates once the
 + * score reaches stop_at (0 = scan all). >=0 score, <0 on error. */
@@ -3886,11 +5324,11 @@ index 0000000..ffb50c9
 +#ifdef __cplusplus
 +}
 +#endif
-diff --git a/libfprint/meson.build b/libfprint/meson.build
-index e837e56..80b524f 100644
---- a/libfprint/meson.build
-+++ b/libfprint/meson.build
-@@ -135,6 +135,16 @@ driver_sources = {
+diff --git c/libfprint/meson.build w/libfprint/meson.build
+index e837e56..dd2135f 100644
+--- c/libfprint/meson.build
++++ w/libfprint/meson.build
+@@ -135,6 +135,17 @@ driver_sources = {
          'drivers/goodixgm168/goodix_gm168_proto.c',
          'drivers/goodixgm168/goodix_gm168_tls.c',
      ),
@@ -3899,6 +5337,7 @@ index e837e56..80b524f 100644
 +    'goodixgm168sigfm' : files(
 +        'drivers/goodixgm168sigfm/goodix_gm168_sigfm.c',
 +        'drivers/goodixgm168sigfm/goodix_gm168_pp.c',
++        'drivers/goodixgm168sigfm/goodix_gm168_enroll.c',
 +        'drivers/goodixgm168sigfm/sigfm_engine.cpp',
 +        'drivers/goodixgm168sigfm/sigfm.cpp',
 +        'drivers/goodixgm168/goodix_gm168_proto.c',
@@ -3907,7 +5346,7 @@ index e837e56..80b524f 100644
      'goodixmoc' : files(
          'drivers/goodixmoc/goodix.c',
          'drivers/goodixmoc/goodix_proto.c',
-@@ -151,6 +161,7 @@ helper_sources = {
+@@ -151,6 +162,7 @@ helper_sources = {
      'aesx660': files('drivers/aesx660.c'),
      'aes3k': files('drivers/aes3k.c'),
      'openssl': files(),
@@ -3915,50 +5354,64 @@ index e837e56..80b524f 100644
      'pixman': files(),
      'udev': files(),
      'virtual': files('drivers/virtual-device-listener.c'),
-diff --git a/meson.build b/meson.build
-index e406702..0b395d3 100644
---- a/meson.build
-+++ b/meson.build
-@@ -114,6 +114,11 @@ have_spi = host_machine.system() == 'linux'
+diff --git c/meson.build w/meson.build
+index e406702..04b73c8 100644
+--- c/meson.build
++++ w/meson.build
+@@ -114,6 +114,19 @@ have_spi = host_machine.system() == 'linux'
  # Drivers
  drivers = get_option('drivers').split(',')
  
-+# The goodixgm168sigfm driver needs OpenCV 5 for its SIGFM (SIFT) matcher.
-+# Like the SPI drivers, it is enabled automatically when its dependency is
-+# present and skipped silently otherwise.
-+opencv5_probe = dependency('opencv5', required: false)
++# The goodixgm168sigfm driver needs OpenCV for its SIGFM (SIFT) matcher.
++# OpenCV 5 (Arch) is preferred; OpenCV 4 (Debian/Ubuntu, >= 4.4 where SIFT is
++# in the main features2d module) is accepted as a fallback so the same source
++# builds on both. The C++ uses only APIs and headers common to 4.4+ and 5;
++# only the module names differ, handled in the 'opencv' helper below. Like the
++# SPI drivers, it is enabled automatically when its dependency is present and
++# skipped silently otherwise.
++opencv_probe = dependency('opencv5', required: false)
++have_opencv5 = opencv_probe.found()
++if not have_opencv5
++    opencv_probe = dependency('opencv4', required: false)
++endif
 +
  drivers_info = {
      'upektc_img': {},
      'vfs5011': { 'endian_dependent': true },
-@@ -141,6 +146,7 @@ drivers_info = {
+@@ -141,6 +154,7 @@ drivers_info = {
      'upeksonly': {},
      'upekts': {},
      'goodixgm168': { 'helper': ['openssl'] },
-+    'goodixgm168sigfm': { 'helper': ['openssl', 'opencv'], 'optional': not opencv5_probe.found() },
++    'goodixgm168sigfm': { 'helper': ['openssl', 'opencv'], 'optional': not opencv_probe.found() },
      'goodixmoc': {},
      'nb1010': {},
      'fpcmoc': {},
-@@ -244,6 +250,24 @@ foreach i : driver_helpers
+@@ -244,6 +258,30 @@ foreach i : driver_helpers
          endif
  
          optional_deps += openssl_dep
 +    elif i == 'opencv'
-+        if not opencv5_probe.found()
-+            error('OpenCV 5 is required for @0@ and possibly others'.format(driver))
++        if not opencv_probe.found()
++            error('OpenCV 5 or OpenCV 4 (>= 4.4) is required for @0@ and possibly others'.format(driver))
 +        endif
 +
-+        # Only headers and the four modules SIGFM needs, wrapped in an
-+        # anonymous dependency. Using the opencv5 pkg-config entry directly
-+        # would drag its full link line (dozens of modules: viz, hdf, ...)
-+        # into the library and into g-ir-scanner, which resolves pkg-config
-+        # dependencies by name.
++        # Only headers and the modules SIGFM needs, wrapped in an anonymous
++        # dependency. Using the opencv pkg-config entry directly would drag its
++        # full link line (dozens of modules: viz, hdf, ...) into the library
++        # and into g-ir-scanner, which resolves pkg-config dependencies by
++        # name. Module names differ between OpenCV 5 and 4 (features/features2d,
++        # calib/calib3d; OpenCV 4 folds the geometry helpers into calib3d).
++        if have_opencv5
++            opencv_modules = ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann', 'opencv_calib', 'opencv_geometry']
++        else
++            opencv_modules = ['opencv_core', 'opencv_imgproc', 'opencv_features2d', 'opencv_flann', 'opencv_calib3d']
++        endif
 +        opencv_libs = []
-+        foreach opencv_module : ['opencv_core', 'opencv_imgproc', 'opencv_features', 'opencv_flann']
++        foreach opencv_module : opencv_modules
 +            opencv_libs += cpp.find_library(opencv_module)
 +        endforeach
 +        optional_deps += declare_dependency(
-+            compile_args: '-I' + opencv5_probe.get_variable(pkgconfig: 'includedir'),
++            compile_args: '-I' + opencv_probe.get_variable(pkgconfig: 'includedir'),
 +            dependencies: opencv_libs,
 +        )
      elif i == 'udev'

@@ -1,0 +1,57 @@
+Source: libfprint-goodix-gm168sec
+Section: libs
+Priority: optional
+Maintainer: Evgenii Sergeev <ejsergeev@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ meson (>= 0.56.0),
+ ninja-build,
+ pkg-config,
+ libglib2.0-dev,
+ libgusb-dev,
+ libgudev-1.0-dev,
+ libssl-dev,
+ libpixman-1-dev,
+ libopencv-dev (>= 4.4),
+ libcairo2-dev,
+ libgirepository1.0-dev,
+ gobject-introspection,
+ python3,
+Standards-Version: 4.6.2
+Homepage: https://github.com/ejsergeev/libfprint-goodix-gm168sec
+Rules-Requires-Root: no
+
+Package: libfprint-goodix-gm168sec
+Architecture: any
+Multi-Arch: same
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+Provides:
+ libfprint-2-2 (= ${stock:Version}),
+ libfprint-2-dev (= ${stock:Version}),
+ gir1.2-fprint-2.0 (= ${stock:Version}),
+Conflicts:
+ libfprint-2-2,
+ libfprint-2-dev,
+ gir1.2-fprint-2.0,
+Replaces:
+ libfprint-2-2,
+ libfprint-2-dev,
+ gir1.2-fprint-2.0,
+Description: fingerprint library with the Goodix GM168SEC (27c6:589a) driver
+ A drop-in replacement for the system libfprint that adds two drivers for
+ the Goodix GM168SEC sensor (USB 27c6:589a), found in some Xiaomi/other
+ laptops:
+ .
+  * goodixgm168 -- capture-only FpImageDevice (its NBIS/Bozorth matcher
+    cannot match on this 13 mm2 sensor; provided for completeness);
+  * goodixgm168sigfm -- an FpDevice that runs the host-side SIGFM (SIFT)
+    matcher and provides working enrol AND verify. This is the driver that
+    binds by default. It needs OpenCV (>= 4.4, or 5), hence the libopencv
+    dependency.
+ .
+ Because the drivers are compiled into libfprint-2.so.2, this package ships
+ the patched runtime library and replaces the stock libfprint-2-2 in place,
+ so fprintd and every other consumer keep working unchanged. The soname and
+ exported symbols are identical to upstream 1.94.100.

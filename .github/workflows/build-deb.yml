@@ -1,0 +1,60 @@
+name: build-deb
+
+# Build the Debian/Ubuntu .deb and prove it actually installs over the stock
+# libfprint. Runs the same build-deb.sh a user runs, then test-installs the
+# resulting package on top of a stock Ubuntu that already has fprintd +
+# libfprint-2-2 pulled in, catching any Provides/Conflicts/Replaces or
+# dependency mistakes. Matrix covers the OpenCV-4 Ubuntu releases (>= 22.04,
+# where SIFT is in the main features2d module).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [ "ubuntu:22.04", "ubuntu:24.04" ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test-install the .deb in ${{ matrix.release }}
+        run: |
+          docker run --rm -v "$PWD":/pkg -w /pkg -e DEBIAN_FRONTEND=noninteractive \
+            ${{ matrix.release }} bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential devscripts debhelper meson ninja-build pkg-config \
+                git ca-certificates \
+                libglib2.0-dev libgusb-dev libgudev-1.0-dev libssl-dev \
+                libpixman-1-dev libopencv-dev libcairo2-dev \
+                libgirepository1.0-dev gobject-introspection python3
+
+              # Pull in the stock runtime + a consumer (fprintd) so the
+              # test-install has something whose libfprint-2-2 dependency our
+              # package must satisfy via Provides.
+              apt-get install -y --no-install-recommends fprintd libfprint-2-2 || true
+
+              ./build-deb.sh
+
+              echo "==== test install ===="
+              apt-get install -y ./libfprint-goodix-gm168sec_*.deb
+              echo "==== verify our drivers are in the installed library ===="
+              LIB=$(dpkg -L libfprint-goodix-gm168sec | grep -m1 "libfprint-2.so.2.0.0")
+              strings "$LIB" | grep -q goodixgm168sigfm
+              echo "OK: goodixgm168sigfm present in $LIB"
+              echo "==== fprintd still satisfied? ===="
+              dpkg -s fprintd >/dev/null && echo "fprintd still installed"
+            '
+
+      - name: Upload the .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfprint-goodix-gm168sec-deb-${{ strategy.job-index }}
+          path: "*.deb"
+          if-no-files-found: error

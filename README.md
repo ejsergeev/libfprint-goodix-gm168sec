@@ -34,7 +34,8 @@ exported symbols, same installed files, plus the two drivers.
 
 ## Requirements
 
-- Arch Linux (or derivative), `x86_64`.
+- Arch Linux (or derivative), `x86_64` — or Debian/Ubuntu 22.04+ via the
+  `.deb` (see [On Debian / Ubuntu](#on-debian--ubuntu-deb)).
 - The Goodix GM168SEC sensor, USB ID `27c6:589a` (`lsusb | grep 27c6:589a`).
 - **The sensor's 32-byte pre-shared key**, extracted once from the Windows
   installation that provisioned the reader. **The driver does nothing without
@@ -83,6 +84,50 @@ stock package back (different package name). You only rebuild when you want a
 newer libfprint base: bump `pkgver` once the patches are refreshed against it.
 If you ever see a dependency want to pull stock `libfprint`, it means something
 requires a newer version than `pkgver`; rebuild this against that version.
+
+### On Debian / Ubuntu (.deb)
+
+Ubuntu **22.04 or newer** (needs OpenCV ≥ 4.4, where SIFT is in the main
+`features2d` module). The same driver source builds against OpenCV 4 or 5.
+
+```bash
+git clone https://github.com/ejsergeev/libfprint-goodix-gm168sec.git
+cd libfprint-goodix-gm168sec
+
+# build dependencies
+sudo apt-get update
+sudo apt-get install -y build-essential devscripts debhelper meson ninja-build \
+  pkg-config git libglib2.0-dev libgusb-dev libgudev-1.0-dev libssl-dev \
+  libpixman-1-dev libopencv-dev libcairo2-dev libgirepository1.0-dev \
+  gobject-introspection python3
+
+# build the .deb
+./build-deb.sh
+
+# install it (replaces the stock libfprint-2-2 in place)
+sudo apt-get install ./libfprint-goodix-gm168sec_*.deb
+```
+
+The package **Provides/Conflicts/Replaces** `libfprint-2-2`, `libfprint-2-dev`
+and `gir1.2-fprint-2.0`, so `fprintd` and every other consumer keep working —
+the drivers are compiled into `libfprint-2.so.2`, whose soname and exported
+symbols are identical to upstream 1.94.100. `apt` will remove the stock
+libfprint packages and install this one; that is expected.
+
+A normal `apt upgrade` can later pull the stock `libfprint-2-2` back (same
+provided name, higher archive version). To prevent that, pin it:
+
+```bash
+sudo tee /etc/apt/preferences.d/libfprint-goodix-gm168sec >/dev/null <<'EOF'
+Package: libfprint-2-2 libfprint-2-dev gir1.2-fprint-2.0
+Pin: release *
+Pin-Priority: -1
+EOF
+```
+
+Then continue with the pre-shared key and enrolment steps below (they are
+OS-independent). The `.deb` is built and **test-installed on Ubuntu 22.04 and
+24.04 in CI** (`.github/workflows/build-deb.yml`).
 
 ## Pre-shared key (required)
 

@@ -1,0 +1,24 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: libfprint
+Source: https://gitlab.freedesktop.org/libfprint/libfprint
+
+Files: *
+Copyright: 2007-2024 the libfprint authors
+License: LGPL-2.1+
+
+Files: debian/* libfprint/drivers/goodixgm168* libfprint/drivers/goodixgm168sigfm/*
+Copyright: 2026 Evgenii Sergeev <ejsergeev@gmail.com>
+License: LGPL-2.1+
+Comment:
+ The goodixgm168 and goodixgm168sigfm drivers, and this Debian packaging,
+ are added downstream. The vendored SIGFM matcher
+ (drivers/goodixgm168sigfm/sigfm.*) is (c) 2022 its authors, LGPL-2.1+.
+
+License: LGPL-2.1+
+ This package is free software; you can redistribute it and/or modify it
+ under the terms of the GNU Lesser General Public License as published by
+ the Free Software Foundation; either version 2.1 of the License, or (at
+ your option) any later version.
+ .
+ On Debian systems the full text of the LGPL-2.1 is in
+ /usr/share/common-licenses/LGPL-2.1.

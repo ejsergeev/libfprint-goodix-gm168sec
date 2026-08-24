@@ -1,0 +1,13 @@
+libfprint-goodix-gm168sec (1.94.100+gm168sec1) unstable; urgency=medium
+
+  * Drop-in libfprint replacement adding the Goodix GM168SEC (27c6:589a)
+    drivers on top of upstream libfprint 1.94.100:
+    - goodixgm168 capture driver;
+    - goodixgm168sigfm SIGFM/SIFT matching driver (working enrol + verify),
+      with coverage-seeking enrolment, the RANSAC fusion verify channel,
+      the adaptive gallery, the optional enrolment rehearsal phase, and the
+      dual-boot TLS-retry crash fix.
+  * Builds against OpenCV 4 (>= 4.4) or OpenCV 5; the matcher source is
+    common to both, only the meson module names differ.
+
+ -- Evgenii Sergeev <ejsergeev@gmail.com>  Mon, 24 Aug 2026 21:30:00 +0200
