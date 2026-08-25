@@ -1337,10 +1337,10 @@ index 0000000..52cc7ab
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
 diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..e9f22c1
+index 0000000..8a4ba82
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,3183 @@
+@@ -0,0 +1,3209 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -2854,6 +2854,32 @@ index 0000000..e9f22c1
 +            }
 +
 +          start_init_ssm (self);
++          return;
++        }
++
++      /* A handshake failure that survives the retry above is the stuck-session
++       * case: the sensor still holds a live TLS-PSK session from another OS
++       * (typically after a dual-boot into Windows) and refuses to open a new
++       * one, so it either stays silent ("did not complete") or replies under
++       * the foreign keys ("bad record mac"). No safe software sequence resets
++       * it (research/43); only a hardware power cycle does. Replace the opaque
++       * protocol error with actionable guidance. */
++      if (g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
++          error->message != NULL &&
++          strstr (error->message, "handshake") != NULL)
++        {
++          fp_warn ("initialisation failed (stuck TLS session): %s",
++                   error->message);
++          g_clear_error (&error);
++          op_fail (self,
++                   fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                             "the fingerprint sensor is still "
++                                             "held by another operating "
++                                             "system's session and will not "
++                                             "start a new one; power-cycle it "
++                                             "(suspend/resume with deep sleep, "
++                                             "hibernate, or reboot) and try "
++                                             "again"));
 +          return;
 +        }
 +

@@ -1,3 +1,14 @@
+libfprint-goodix-gm168sec (1.94.100+gm168sec2) unstable; urgency=medium
+
+  * goodixgm168sigfm: when the sensor is still holding a TLS-PSK session from
+    another operating system (typically after a dual-boot into Windows) and
+    refuses to open a new one, report actionable guidance ("power-cycle the
+    sensor: suspend/resume with deep sleep, hibernate, or reboot") instead of
+    the opaque bad-record-mac / handshake-timeout protocol error. research/43
+    established that no safe software sequence resets the foreign session.
+
+ -- Evgenii Sergeev <ejsergeev@gmail.com>  Mon, 25 Aug 2026 20:35:00 +0200
+
 libfprint-goodix-gm168sec (1.94.100+gm168sec1) unstable; urgency=medium
 
   * Drop-in libfprint replacement adding the Goodix GM168SEC (27c6:589a)
