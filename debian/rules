@@ -47,6 +47,8 @@ override_dh_auto_install:
 	  debian/libfprint-goodix-gm168sec/usr/share/libfprint-goodix-gm168sec/fprintd-tuning.conf
 	install -Dm755 extras/gm168-setup \
 	  debian/libfprint-goodix-gm168sec/usr/bin/gm168-setup
+	install -Dm755 extras/gm168-read-sealed \
+	  debian/libfprint-goodix-gm168sec/usr/bin/gm168-read-sealed
 
 override_dh_gencontrol:
 	dh_gencontrol -- -Vstock:Version='$(STOCK_VERSION)'
