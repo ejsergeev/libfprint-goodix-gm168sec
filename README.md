@@ -19,6 +19,11 @@ drivers:
   verification, and an env-tunable operating point. It binds the device by
   default.
 
+Optionally, matching can be handed to the sensor vendor's own engine — the one
+Windows Hello uses — running out of process under Wine with a DLL you copy
+from your own Windows installation (it is not shipped here). See
+[`matchd/README.md`](matchd/README.md).
+
 It is a drop-in replacement for the system `libfprint`: same soname, same
 exported symbols, same installed files, plus the two drivers.
 
