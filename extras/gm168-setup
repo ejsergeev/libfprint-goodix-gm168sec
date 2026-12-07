@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+#
+# gm168-setup -- one entry point for setting up the Goodix GM168SEC
+# fingerprint sensor (USB 27c6:589a) on Linux after installing the
+# libfprint-goodix-gm168sec package.
+#
+# Subcommands:
+#   status        show device / PSK / tuning / fprintd / PAM state
+#   enroll        enrol a finger (wraps fprintd-enroll)
+#   verify        quick self-test (wraps fprintd-verify)
+#   pam-enable    add fingerprint auth to sudo (opt-in, reversible)
+#   pam-disable   remove it again
+#   help          this text
+#
+# Everything it changes is reversible; PAM edits are backed up and tagged.
+set -euo pipefail
+
+VID_PID="27c6:589a"
+PSK=/etc/goodix-gm168/psk.bin
+TUNING=/etc/systemd/system/fprintd.service.d/50-gm168-tuning.conf
+PAM_SUDO=/etc/pam.d/sudo
+PAM_MARK="# gm168-setup: fingerprint auth"
+
+c_green=$'\e[32m'; c_red=$'\e[31m'; c_yel=$'\e[33m'; c_off=$'\e[0m'
+ok(){   printf '  %s[ ok ]%s %s\n'   "$c_green" "$c_off" "$*"; }
+bad(){  printf '  %s[fail]%s %s\n'   "$c_red"   "$c_off" "$*"; }
+warn(){ printf '  %s[warn]%s %s\n'   "$c_yel"   "$c_off" "$*"; }
+
+need_root(){ if [ "$(id -u)" -ne 0 ]; then echo "This needs root: sudo gm168-setup $*" >&2; exit 1; fi; }
+
+cmd_status(){
+    echo "GM168SEC fingerprint sensor status"
+    echo "----------------------------------"
+    if lsusb 2>/dev/null | grep -qi "$VID_PID"; then
+        ok "sensor $VID_PID present on USB"
+    else
+        bad "sensor $VID_PID NOT found (under WSL, attach it with: usbipd attach --busid <id> --wsl)"
+    fi
+
+    if [ -f "$PSK" ]; then
+        sz=$(stat -c%s "$PSK" 2>/dev/null || echo 0)
+        if [ "$sz" -eq 32 ]; then ok "PSK present ($PSK, 32 bytes)"
+        else bad "PSK $PSK has wrong size ($sz bytes, expected 32)"; fi
+    else
+        bad "PSK missing ($PSK) -- sensor cannot start a TLS session (see README: PSK bootstrap)"
+    fi
+
+    if [ -f "$TUNING" ]; then ok "operating-point drop-in active ($TUNING)"
+    else warn "tuning drop-in not installed -- using conservative built-in defaults"; fi
+
+    if command -v fprintd-list >/dev/null 2>&1; then
+        if fprintd-list "$(id -un)" >/dev/null 2>&1; then ok "fprintd responds; prints enrolled for $(id -un)"
+        else warn "no prints enrolled for $(id -un) yet (run: gm168-setup enroll)"; fi
+    else warn "fprintd CLI tools not found (install fprintd)"; fi
+
+    if grep -qF "$PAM_MARK" "$PAM_SUDO" 2>/dev/null; then ok "fingerprint auth enabled for sudo"
+    else warn "fingerprint auth for sudo not enabled (optional: gm168-setup pam-enable)"; fi
+}
+
+cmd_enroll(){
+    command -v fprintd-enroll >/dev/null 2>&1 || { echo "fprintd-enroll not found"; exit 1; }
+    [ -f "$PSK" ] || { bad "no PSK -- bootstrap it first (see README)"; exit 1; }
+    echo "Enrolling a finger for $(id -un). Press the SAME finger repeatedly,"
+    echo "re-placing it a little each time (centre, then edges) for best coverage."
+    exec fprintd-enroll "$(id -un)"
+}
+
+cmd_verify(){
+    command -v fprintd-verify >/dev/null 2>&1 || { echo "fprintd-verify not found"; exit 1; }
+    exec fprintd-verify "$(id -un)"
+}
+
+cmd_pam_enable(){
+    need_root pam-enable
+    if grep -qF "$PAM_MARK" "$PAM_SUDO"; then ok "already enabled"; return; fi
+    cp -a "$PAM_SUDO" "${PAM_SUDO}.gm168.bak"
+    tmp=$(mktemp)
+    { printf '%s\n' "$PAM_MARK"
+      printf '%s\n' "auth      sufficient pam_fprintd.so"
+      cat "$PAM_SUDO"; } > "$tmp"
+    install -m644 "$tmp" "$PAM_SUDO"; rm -f "$tmp"
+    ok "fingerprint auth added to $PAM_SUDO (backup: ${PAM_SUDO}.gm168.bak)"
+    echo "  Test in a NEW terminal before closing this one: sudo -k; sudo true"
+}
+
+cmd_pam_disable(){
+    need_root pam-disable
+    if ! grep -qF "$PAM_MARK" "$PAM_SUDO"; then ok "not enabled; nothing to do"; return; fi
+    tmp=$(mktemp)
+    grep -vF "$PAM_MARK" "$PAM_SUDO" | grep -v '^auth      sufficient pam_fprintd.so$' > "$tmp"
+    install -m644 "$tmp" "$PAM_SUDO"; rm -f "$tmp"
+    ok "fingerprint auth removed from $PAM_SUDO"
+}
+
+case "${1:-help}" in
+    status)      cmd_status ;;
+    enroll)      cmd_enroll ;;
+    verify)      cmd_verify ;;
+    pam-enable)  cmd_pam_enable ;;
+    pam-disable) cmd_pam_disable ;;
+    help|-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "unknown subcommand: $1" >&2; echo "try: gm168-setup help" >&2; exit 2 ;;
+esac

@@ -1,0 +1,24 @@
+#!/bin/sh
+# postrm for libfprint-goodix-gm168sec
+# On purge, remove everything postinst created under /etc so the system is
+# left exactly as it was before install.
+set -e
+
+TUNING_DST=/etc/systemd/system/fprintd.service.d/50-gm168-tuning.conf
+APT_PIN=/etc/apt/preferences.d/99-gm168-libfprint.pref
+
+case "$1" in
+    purge)
+        rm -f "$TUNING_DST" "$APT_PIN"
+        rmdir --ignore-fail-on-non-empty /etc/systemd/system/fprintd.service.d 2>/dev/null || true
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0
