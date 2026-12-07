@@ -1,0 +1,12 @@
+[Unit]
+Description=Goodix GM168SEC vendor-engine matcher socket
+
+[Socket]
+ListenStream=/run/gm168-matchd.sock
+# Only root (fprintd) may talk to the matcher: frames and templates are biometric data.
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+
+[Install]
+WantedBy=sockets.target

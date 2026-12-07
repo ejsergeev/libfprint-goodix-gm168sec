@@ -1,0 +1,34 @@
+[Unit]
+Description=Goodix GM168SEC vendor-engine matcher
+Documentation=https://github.com/ejsergeev/libfprint-goodix-gm168sec
+Requires=gm168-matchd.socket
+
+[Service]
+# The engine is closed-source vendor code running under Wine: give it nothing but a
+# private state directory. It sees frames and templates only in memory.
+DynamicUser=yes
+StateDirectory=gm168-matchd
+Environment=HOME=/var/lib/gm168-matchd
+Environment=WINEPREFIX=/var/lib/gm168-matchd/wineprefix
+Environment=WINEDEBUG=-all
+Environment=WINEDLLOVERRIDES=mscoree,mshtml=
+# Create the Wine prefix once, ahead of the first match.
+ExecStartPre=/bin/sh -c 'test -d "$WINEPREFIX/drive_c" || wineboot --init'
+ExecStart=@LIBEXEC@/gm168-matchd --dll @SHARE@/GoodixEngineAdapter.dll --engine @LIBEXEC@/gm168-matchd-engine.exe
+TimeoutStartSec=300
+Restart=on-failure
+
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+NoNewPrivileges=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=

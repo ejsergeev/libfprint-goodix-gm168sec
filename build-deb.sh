@@ -40,6 +40,8 @@ patch -d "$SRC" -Np1 < "$REPO/0002-goodixgm168sigfm-matching-driver.patch"
 
 echo ">> installing debian/ packaging"
 cp -a "$REPO/debian" "$SRC/debian"
+# debian/rules installs the tuning drop-in and gm168-setup from extras/.
+cp -a "$REPO/extras" "$SRC/extras"
 
 echo ">> building the .deb (binary only)"
 ( cd "$SRC" && dpkg-buildpackage -b -us -uc )
