@@ -19,7 +19,7 @@
 pkgname=libfprint-goodix-gm168sec
 _pkgname=libfprint
 pkgver=1.94.100
-pkgrel=3
+pkgrel=4
 pkgdesc="libfprint with a driver for the Goodix GM168SEC (27c6:589a) reader, using a host-side SIFT matcher (SIGFM)"
 url="https://github.com/ejsergeev/libfprint-goodix-gm168sec"
 arch=(x86_64)
