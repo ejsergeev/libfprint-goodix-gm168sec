@@ -1,0 +1,51 @@
+#!/bin/sh
+# postinst for libfprint-goodix-gm168sec
+#
+# Makes the package "just work" after install, WITHOUT touching anything that
+# affects the login/auth stack (PAM is left to the opt-in `gm168-setup` tool):
+#   1. activate the validated SIGFM operating point as an fprintd drop-in;
+#   2. pin the stock libfprint-2-2 out so apt upgrades don't replace this
+#      package (we Provide libfprint-2-2, so dependants stay satisfied);
+#   3. reload systemd so the drop-in takes effect on the next fprintd use.
+set -e
+
+TUNING_SRC=/usr/share/libfprint-goodix-gm168sec/fprintd-tuning.conf
+TUNING_DIR=/etc/systemd/system/fprintd.service.d
+TUNING_DST=$TUNING_DIR/50-gm168-tuning.conf
+APT_PIN=/etc/apt/preferences.d/99-gm168-libfprint.pref
+
+case "$1" in
+    configure)
+        # 1. operating-point drop-in (don't clobber a user-edited copy)
+        if [ -f "$TUNING_SRC" ] && [ ! -e "$TUNING_DST" ]; then
+            mkdir -p "$TUNING_DIR"
+            cp "$TUNING_SRC" "$TUNING_DST"
+            chmod 644 "$TUNING_DST"
+        fi
+
+        # 2. keep stock libfprint-2-2 from coming back on upgrade
+        if [ ! -e "$APT_PIN" ]; then
+            cat > "$APT_PIN" <<'EOF'
+# Installed by libfprint-goodix-gm168sec. The GM168SEC package Provides
+# libfprint-2-2, so dependants are satisfied; block the stock package so an
+# apt upgrade never pulls the un-patched libfprint back in. Remove this file
+# (or `apt purge libfprint-goodix-gm168sec`) to undo.
+Package: libfprint-2-2
+Pin: release *
+Pin-Priority: -1
+EOF
+        fi
+
+        # 3. activate the drop-in (dbus-activated service: no restart needed)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            systemctl stop fprintd.service 2>/dev/null || true
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

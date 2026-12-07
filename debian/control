@@ -11,6 +11,7 @@ Build-Depends:
  libgusb-dev,
  libgudev-1.0-dev,
  libudev-dev,
+ systemd-dev,
  libssl-dev,
  libpixman-1-dev,
  libopencv-dev (>= 4.4),

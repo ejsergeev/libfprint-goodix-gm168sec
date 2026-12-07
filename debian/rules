@@ -25,7 +25,7 @@ override_dh_auto_configure:
 	  -Dintrospection=true \
 	  -Ddoc=false \
 	  -Dudev_rules=disabled \
-	  -Dudev_hwdb=disabled
+	  -Dudev_hwdb=enabled
 
 # The libfprint test suite (umockdev + python3-dbusmock virtual devices) is
 # validated by the Arch CI; the .deb only needs the library to build, so skip
@@ -41,6 +41,12 @@ override_dh_auto_test:
 # releases.
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/libfprint-goodix-gm168sec
+	# Ship the validated operating point as a reference drop-in (postinst
+	# activates it under /etc) plus the one-shot setup CLI.
+	install -Dm644 extras/fprintd-tuning.conf \
+	  debian/libfprint-goodix-gm168sec/usr/share/libfprint-goodix-gm168sec/fprintd-tuning.conf
+	install -Dm755 extras/gm168-setup \
+	  debian/libfprint-goodix-gm168sec/usr/bin/gm168-setup
 
 override_dh_gencontrol:
 	dh_gencontrol -- -Vstock:Version='$(STOCK_VERSION)'
