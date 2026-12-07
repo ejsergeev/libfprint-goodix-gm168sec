@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+#
+# gm168-read-sealed -- read the sealed pre-shared-key blob out of the Goodix
+# GM168SEC sensor (USB 27c6:589a) and save it as ./sealed.bin (324 bytes).
+#
+#   sudo gm168-read-sealed
+#
+# This is step 1 of the one-time key recovery described in the README. It only
+# READS from the sensor (command 0xe4, before any TLS session); nothing is
+# written to the device and an existing /etc/goodix-gm168/psk.bin is not
+# touched. The blob is useless by itself: it has to be unsealed on the Windows
+# installation that set the sensor up (extras/unseal-psk.ps1).
+#
+# How: fprintd is pointed, through a temporary systemd drop-in, at an empty
+# key directory and at the capture-only driver, then asked to start an
+# enrolment. With no key present the driver dumps the sealed blob and stops.
+# The drop-in is removed again on exit.
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root: sudo $0" >&2; exit 1; }
+command -v fprintd-enroll >/dev/null 2>&1 || { echo "fprintd-enroll not found (install fprintd)" >&2; exit 1; }
+lsusb 2>/dev/null | grep -qi "27c6:589a" || { echo "sensor 27c6:589a not found on USB" >&2; exit 1; }
+
+TARGET_USER="${SUDO_USER:-root}"
+OUT="$PWD/sealed.bin"
+DIR=/var/lib/fprint/gm168-sealed-read
+DROPIN_DIR=/etc/systemd/system/fprintd.service.d
+DROPIN="$DROPIN_DIR/99-gm168-sealed-read.conf"
+
+rm -rf "$DIR"
+mkdir -p "$DIR"
+chmod 700 "$DIR"
+
+mkdir -p "$DROPIN_DIR"
+cat > "$DROPIN" <<EOF
+[Service]
+Environment=FP_DRIVERS_ALLOWLIST=goodixgm168
+Environment=FP_GOODIX_GM168_DIR=$DIR
+EOF
+systemctl daemon-reload
+systemctl stop fprintd.service 2>/dev/null || true
+
+restore() {
+    rm -f "$DROPIN"
+    rmdir --ignore-fail-on-non-empty "$DROPIN_DIR" 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl stop fprintd.service 2>/dev/null || true
+    if [ -f "$DIR/sealed.bin" ]; then
+        cp "$DIR/sealed.bin" "$OUT"
+        chown "$TARGET_USER": "$OUT" 2>/dev/null || true
+        rm -rf "$DIR"
+        size=$(stat -c%s "$OUT")
+        if [ "$size" -eq 324 ]; then
+            echo "OK: $OUT ($size bytes). Next: unseal it on Windows (see README)."
+        else
+            echo "WARNING: $OUT is $size bytes, expected 324." >&2
+        fi
+    else
+        rm -rf "$DIR"
+        echo "FAILED: the sensor did not return the sealed blob." >&2
+        echo "Look at: journalctl -u fprintd -n 50 --no-pager" >&2
+        exit 1
+    fi
+}
+trap restore EXIT
+
+echo "Reading the sealed blob (the enrolment below is expected to fail)..."
+fprintd-enroll "$TARGET_USER" >/dev/null 2>&1 || true
