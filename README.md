@@ -315,9 +315,19 @@ sudo systemctl restart fprintd
 ```
 
 Removing that file reverts to the conservative built-in defaults
-(`SIGFM 0.75/0.05/0.05`, `TVERIFY=60`). The tuned point trades some measured
-false-accept margin for usability; the numbers behind it come from a
-single-operator dataset, so choose deliberately.
+(`SIGFM 0.75/0.05/0.05`, `TVERIFY=60`).
+
+The shipped point is `SIGFM 0.80/0.08/0.08`, `TVERIFY=200`. On the one-operator
+dataset (71 genuine / 69 impostor touches) it accepts ~15/71 genuine at **zero**
+impostor accepts, versus ~10/71 for the older `0.85/0.10/0.10`, `TVERIFY=1000`
+point — more genuine accepts at the same false-accept rate, once frames are
+correctly oriented. The margin above the impostor ceiling is small (a few
+impostor fingers), so a broader population may want a higher `TVERIFY`. You can
+reproduce and re-sweep these numbers with [`hwtest/`](hwtest/).
+
+Native SIGFM is a usable but weak fallback, not vendor-grade: the vendor engine
+(`gm168-matchd`) reaches 67/71 offline and ~30/30 live on the same data. If you
+have it set up, prefer it for daily use; SIGFM is the no-wine default.
 
 ## PAM (login / sudo / lock screen)
 
