@@ -1,3 +1,13 @@
+libfprint-goodix-gm168sec (1.94.100+gm168sec3) unstable; urgency=medium
+
+  * goodixgm168sigfm: discard TLS records left queued by an interrupted
+    session before requesting a new handshake, and ignore TLS records until
+    the handshake has been requested. A stale encrypted frame fed into the
+    fresh context caused "bad record mac" and a sensor that stayed unusable
+    across reboots until another OS reset it.
+
+ -- Evgenii Sergeev <ejsergeev@gmail.com>  Thu, 10 Dec 2026 21:59:20 +0100
+
 libfprint-goodix-gm168sec (1.94.100+gm168sec2) unstable; urgency=medium
 
   * goodixgm168sigfm: when the sensor is still holding a TLS-PSK session from

@@ -1830,10 +1830,10 @@ index 0000000..52cc7ab
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
 diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..1e0d17f
+index 0000000..8bfbb0d
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,3768 @@
+@@ -0,0 +1,3853 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -2134,6 +2134,7 @@ index 0000000..1e0d17f
 +  INIT_RESET_ACK,
 +  INIT_VERSION,
 +  INIT_VERSION_ACK,
++  INIT_DRAIN,
 +  INIT_TLS_START,
 +  INIT_TLS_START_ACK,
 +  INIT_TLS_RX,
@@ -2227,8 +2228,14 @@ index 0000000..1e0d17f
 +  /* Consecutive quiet wait-for-touch polls (re-arm when it accumulates). */
 +  int             poll_timeouts;
 +  int             init_attempts;
++  /* Bulk-IN reads discarded by INIT_DRAIN in the current initialisation. */
++  int             drain_reads;
 +
 +  gboolean        device_removed;
++  /* FALSE until this initialisation has asked the sensor for a new handshake
++   * (INIT_TLS_START). TLS records that arrive before that belong to an
++   * earlier session and are dropped instead of reaching the new context. */
++  gboolean        tls_open;
 +  /* TRUE once initialisation, calibration and the first arm completed. */
 +  gboolean        session_ready;
 +  /* TRUE when the previous operation ended in an error: the next press runs
@@ -2468,6 +2475,14 @@ index 0000000..1e0d17f
 +                      GError                   **error)
 +{
 +  gsize offset = 0;
++
++  /* Records left over from an earlier session (another process killed in
++   * the middle of a handshake or capture, a previous boot, another OS) can
++   * still be queued in the sensor. Fed into a fresh context they derail the
++   * handshake ("decryption failed or bad record mac"); the vendor driver
++   * drops them the same way until it has started its own handshake. */
++  if (!self->tls_open)
++    return TRUE;
 +
 +  while (offset + 4 <= len)
 +    {
@@ -2941,6 +2956,60 @@ index 0000000..1e0d17f
 +                           fpi_device_get_cancellable (device), bg_rx_cb, NULL);
 +}
 +
++/*
++ * Discard whatever the sensor still has queued before a new handshake is
++ * requested: stale TLS records from an interrupted session, late ACKs. Ends
++ * when a read times out (the endpoint is quiet) or after a bounded number of
++ * reads, so a chatty sensor cannot stall initialisation.
++ */
++#define GM168_DRAIN_TIMEOUT_MS   200
++#define GM168_DRAIN_READ_LIMIT   64
++
++static void
++drain_rx_cb (FpiUsbTransfer *transfer,
++             FpDevice       *device,
++             gpointer        user_data,
++             GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "drain read"))
++        return;
++
++      if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
++        {
++          g_error_free (error);
++          if (self->drain_reads > 0)
++            fp_info ("discarded %d stale read(s) before the handshake",
++                     self->drain_reads);
++          fpi_ssm_next_state (transfer->ssm);
++          return;
++        }
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (transfer->actual_length > 0)
++    {
++      self->drain_reads++;
++      fp_dbg ("drain: dropped %zd bytes, packet type 0x%02x",
++              (gssize) transfer->actual_length, transfer->buffer[0]);
++    }
++
++  if (self->drain_reads >= GM168_DRAIN_READ_LIMIT)
++    {
++      fp_warn ("sensor kept sending after %d drain reads; continuing",
++               self->drain_reads);
++      fpi_ssm_next_state (transfer->ssm);
++      return;
++    }
++
++  fpi_ssm_jump_to_state (transfer->ssm, INIT_DRAIN);
++}
++
 +static void
 +init_run_state (FpiSsm   *ssm,
 +                FpDevice *device)
@@ -2983,9 +3052,22 @@ index 0000000..1e0d17f
 +      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
 +      break;
 +
++    case INIT_DRAIN:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_DRAIN_TIMEOUT_MS,
++                                 fpi_device_get_cancellable (device),
++                                 drain_rx_cb, NULL);
++      }
++      break;
++
 +    case INIT_TLS_START:
 +      {
 +        const guint8 payload[] = { 0x00, 0x00 };
++
++        /* From here on, TLS records belong to the handshake requested now. */
++        self->tls_open = TRUE;
 +
 +        send_cmd (ssm, device, GOODIX_GM168_CMD_TLS_START, payload,
 +                  sizeof (payload));
@@ -3387,9 +3469,10 @@ index 0000000..1e0d17f
 +       * case: the sensor still holds a live TLS-PSK session from another OS
 +       * (typically after a dual-boot into Windows) and refuses to open a new
 +       * one, so it either stays silent ("did not complete") or replies under
-+       * the foreign keys ("bad record mac"). No safe software sequence resets
-+       * it (research/43); only a hardware power cycle does. Replace the opaque
-+       * protocol error with actionable guidance. */
++       * the foreign keys ("bad record mac"). INIT_DRAIN already discards the
++       * records an interrupted session leaves queued, which was the usual
++       * cause; reaching this point means something else holds the session.
++       * Replace the opaque protocol error with actionable guidance. */
 +      if (g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO) &&
 +          error->message != NULL &&
 +          strstr (error->message, "handshake") != NULL)
@@ -3429,6 +3512,8 @@ index 0000000..1e0d17f
 +  FpiSsm *ssm;
 +
 +  self->init_attempts++;
++  self->tls_open = FALSE;
++  self->drain_reads = 0;
 +  self->session_ready = FALSE;
 +  self->tls_retry = 0;
 +  self->ack_retry = 0;
