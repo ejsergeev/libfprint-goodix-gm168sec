@@ -1,0 +1,4 @@
+# generated / built artifacts
+src/
+*.o
+sigfm_bench
