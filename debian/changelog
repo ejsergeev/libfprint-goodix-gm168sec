@@ -1,3 +1,14 @@
+libfprint-goodix-gm168sec (1.94.100+gm168sec4) unstable; urgency=medium
+
+  * goodixgm168sigfm: recover after a warm reboot. When the sensor reports
+    that its MCU lost power (ACK flag 0x02), read the pre-shared-key hash and
+    send the driver-state command (0xc4) before the TLS handshake, as the
+    Windows driver does. Without this every handshake failed with "bad
+    record mac" until the laptop was powered off for several minutes.
+    Nothing is written to the sensor's key storage. Fixes #5.
+
+ -- Evgenii Sergeev <ejsergeev@gmail.com>  Fri, 11 Dec 2026 09:02:38 +0100
+
 libfprint-goodix-gm168sec (1.94.100+gm168sec3) unstable; urgency=medium
 
   * goodixgm168sigfm: discard TLS records left queued by an interrupted
