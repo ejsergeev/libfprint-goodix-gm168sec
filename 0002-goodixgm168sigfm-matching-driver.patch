@@ -1830,10 +1830,10 @@ index 0000000..52cc7ab
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
 diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..8bfbb0d
+index 0000000..ef418ce
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,3853 @@
+@@ -0,0 +1,3977 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -1975,6 +1975,11 @@ index 0000000..8bfbb0d
 + * policy (goodix_gm168_enroll.c); its budgets replace the old
 + * MAX_EMPTY_PRESSES counter. */
 +
++/* ACK status bit: the MCU lost power (or was reset) since the last session. */
++#define GM168_ACK_FLAG_LOST_POWER 0x02
++/* MCU driver-state command; payload { state, 0 }, 1 = host driver up. */
++#define GM168_CMD_SET_DRV_STATE   0xc4
++#define GM168_DRV_STATE_UP        0x01
 +#define GM168_PSK_DIR_ENV       "FP_GOODIX_GM168_DIR"
 +#define GM168_PSK_DIR_DEFAULT   "/etc/goodix-gm168"
 +
@@ -2135,6 +2140,11 @@ index 0000000..8bfbb0d
 +  INIT_VERSION,
 +  INIT_VERSION_ACK,
 +  INIT_DRAIN,
++  INIT_PSK_HASH,
++  INIT_PSK_HASH_ACK,
++  INIT_PSK_HASH_DATA,
++  INIT_DRV_STATE,
++  INIT_DRV_STATE_ACK,
 +  INIT_TLS_START,
 +  INIT_TLS_START_ACK,
 +  INIT_TLS_RX,
@@ -2236,6 +2246,12 @@ index 0000000..8bfbb0d
 +   * (INIT_TLS_START). TLS records that arrive before that belong to an
 +   * earlier session and are dropped instead of reaching the new context. */
 +  gboolean        tls_open;
++  /* Set when an ACK carries GM168_ACK_FLAG_LOST_POWER: the MCU restarted
++   * (warm reboot, soft reset) and needs the driver-state command before it
++   * accepts a TLS handshake again. */
++  gboolean        mcu_lost_power;
++  /* SHA-256 of psk.bin, compared with the hash the MCU reports. */
++  guint8          psk_sha256[32];
 +  /* TRUE once initialisation, calibration and the first arm completed. */
 +  gboolean        session_ready;
 +  /* TRUE when the previous operation ended in an error: the next press runs
@@ -2376,6 +2392,13 @@ index 0000000..8bfbb0d
 +    }
 +
 +  goodix_gm168_tls_set_psk (&self->tls, (const guint8 *) buf, len);
++  {
++    g_autoptr(GChecksum) sum = g_checksum_new (G_CHECKSUM_SHA256);
++    gsize digest_len = sizeof (self->psk_sha256);
++
++    g_checksum_update (sum, (const guchar *) buf, len);
++    g_checksum_get_digest (sum, self->psk_sha256, &digest_len);
++  }
 +  fp_dbg ("pre-shared key loaded from %s", path);
 +
 +  return TRUE;
@@ -2667,8 +2690,12 @@ index 0000000..8bfbb0d
 +        }
 +
 +      if (transfer->actual_length >= 9)
-+        fp_dbg ("acknowledged command 0x%02x with status 0x%02x",
-+                transfer->buffer[7], transfer->buffer[8]);
++        {
++          fp_dbg ("acknowledged command 0x%02x with status 0x%02x",
++                  transfer->buffer[7], transfer->buffer[8]);
++          if (transfer->buffer[8] & GM168_ACK_FLAG_LOST_POWER)
++            self->mcu_lost_power = TRUE;
++        }
 +
 +      if (transfer->actual_length >= 9 &&
 +          transfer->buffer[8] == GOODIX_GM168_STATUS_BAD_CMD)
@@ -3010,6 +3037,49 @@ index 0000000..8bfbb0d
 +  fpi_ssm_jump_to_state (transfer->ssm, INIT_DRAIN);
 +}
 +
++/* Reply to the PSK-hash read: a0 len hdrsum | e4 plen16 | status u8 |
++ * type u32 | len u32 | 32-byte SHA-256 | bodysum. */
++#define GM168_PSK_HASH_OFF 16
++
++static void
++psk_hash_rx_cb (FpiUsbTransfer *transfer,
++                FpDevice       *device,
++                gpointer        user_data,
++                GError         *error)
++{
++  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
++
++  if (error != NULL)
++    {
++      if (handle_fatal_usb_error (self, transfer->ssm, &error, "PSK hash read"))
++        return;
++
++      fpi_ssm_mark_failed (transfer->ssm, error);
++      return;
++    }
++
++  if (transfer->actual_length < GM168_PSK_HASH_OFF + 32 ||
++      transfer->buffer[0] != GOODIX_GM168_PKT_CMD ||
++      transfer->buffer[4] != GOODIX_GM168_CMD_SPEC_DATA)
++    {
++      fp_warn ("unexpected reply to the PSK hash read (%zd bytes, type 0x%02x)",
++               (gssize) transfer->actual_length, transfer->buffer[0]);
++    }
++  else if (transfer->buffer[7] != 0 ||
++           memcmp (transfer->buffer + GM168_PSK_HASH_OFF, self->psk_sha256, 32) != 0)
++    {
++      fp_warn ("the sensor's pre-shared key does not match psk.bin "
++               "(status 0x%02x); the handshake will fail",
++               transfer->buffer[7]);
++    }
++  else
++    {
++      fp_info ("sensor pre-shared key matches psk.bin");
++    }
++
++  fpi_ssm_next_state (transfer->ssm);
++}
++
 +static void
 +init_run_state (FpiSsm   *ssm,
 +                FpDevice *device)
@@ -3060,6 +3130,59 @@ index 0000000..8bfbb0d
 +                                 fpi_device_get_cancellable (device),
 +                                 drain_rx_cb, NULL);
 +      }
++      break;
++
++    case INIT_PSK_HASH:
++      if (self->mcu_lost_power)
++        {
++          /* The MCU restarted without a full power cut (warm reboot, soft
++           * reset). It then fails every handshake with "bad record mac"
++           * until the host reads the key hash and announces the driver
++           * state, as the Windows driver does on this flag. Both are RAM
++           * operations; nothing is written to the sensor's key storage. */
++          const guint8 payload[] = {
++            0x20, 0x00, 0x00, 0x00,   /* chunk length: 32 */
++            0x00, 0x00, 0x00, 0x00,   /* offset */
++            0x01, 0x00, 0x02, 0xbb,   /* type 0xbb020001: PSK hash */
++            0x00, 0x00, 0x00, 0x00,
++          };
++
++          fp_info ("sensor reports a power loss, re-announcing the driver");
++          send_cmd (ssm, device, GOODIX_GM168_CMD_SPEC_DATA, payload,
++                    sizeof (payload));
++        }
++      else
++        {
++          fpi_ssm_jump_to_state (ssm, INIT_TLS_START);
++        }
++      break;
++
++    case INIT_PSK_HASH_ACK:
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
++      break;
++
++    case INIT_PSK_HASH_DATA:
++      {
++        FpiUsbTransfer *transfer = new_bulk_in_transfer (device, ssm);
++
++        fpi_usb_transfer_submit (transfer, GM168_USB_RX_TIMEOUT_MS,
++                                 fpi_device_get_cancellable (device),
++                                 psk_hash_rx_cb, NULL);
++      }
++      break;
++
++    case INIT_DRV_STATE:
++      {
++        const guint8 payload[] = { GM168_DRV_STATE_UP, 0x00 };
++
++        send_cmd (ssm, device, GM168_CMD_SET_DRV_STATE, payload,
++                  sizeof (payload));
++      }
++      break;
++
++    case INIT_DRV_STATE_ACK:
++      self->mcu_lost_power = FALSE;
++      recv_ack (ssm, device, GM168_USB_RX_TIMEOUT_MS);
 +      break;
 +
 +    case INIT_TLS_START:
@@ -3513,6 +3636,7 @@ index 0000000..8bfbb0d
 +
 +  self->init_attempts++;
 +  self->tls_open = FALSE;
++  self->mcu_lost_power = FALSE;
 +  self->drain_reads = 0;
 +  self->session_ready = FALSE;
 +  self->tls_retry = 0;

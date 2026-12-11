@@ -198,7 +198,7 @@ sudo fprintd-verify $USER
 |---|---|
 | `lsusb` shows no `27c6:589a` | Sensor not present, or under WSL not attached — see [Under WSL2](#under-wsl2). |
 | Enrol fails at once, the journal mentions `psk.bin` | The key is missing or not 32 bytes — redo [step 2](#2-recover-the-sensor-key-once-needs-windows). |
-| `stuck TLS session` / `bad record mac` | Another OS left its session open. Dual boot: shut Windows down fully (not hibernate / Fast Startup). WSL: redo the hand-over above. |
+| `stuck TLS session` / `bad record mac` | Another OS left its session open. Dual boot: shut Windows down fully (not hibernate / Fast Startup). WSL: redo the hand-over above. A warm reboot of the same OS is handled automatically since 1.94.100-6 (journal: `sensor reports a power loss`). |
 | `PermissionDenied: … device.enroll` | No local session (WSL, SSH): use `sudo fprintd-enroll $USER`. |
 | `unseal-psk.ps1` says the blob cannot be unsealed | This is not the Windows installation that set the reader up, or Windows was reinstalled since. Set the fingerprint up in that Windows again, then repeat step 2 from the start. |
 | A print enrolled with the vendor engine stops verifying | `gm168-matchd` is not running: `systemctl status gm168-matchd.socket gm168-matchd.service`. |
