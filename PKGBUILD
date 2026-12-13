@@ -19,7 +19,7 @@
 pkgname=libfprint-goodix-gm168sec
 _pkgname=libfprint
 pkgver=1.94.100
-pkgrel=6
+pkgrel=7
 pkgdesc="libfprint with a driver for the Goodix GM168SEC (27c6:589a) reader, using a host-side SIFT matcher (SIGFM)"
 url="https://github.com/ejsergeev/libfprint-goodix-gm168sec"
 arch=(x86_64)
@@ -59,7 +59,7 @@ source=(
 )
 b2sums=('SKIP'
         '265129dcc72bd84bf273a2ef808334134b046cfbfbe8ad5e5e37a41bdac376867f9a96c16981f9fe7ff89d92f89177e51a8fa157a7c69c8418ec7470aa4774d1'
-        'c829d535575cf7161cd84d916dde472b2d36d97dbb894e1c584886a73197e1a1ad35622e34138d24038d18039f056271afe1f8d73b5c62b21a1bb41c99ebbf5c')
+        'eda4bbfd0d56143c57a5def9e5609d10f0546a997001d66ea14f7110e07c665390589bc6e0ccccbda7df6173398e215b1c7ed6447c1f1072166289e7fd89dc55')
 validpgpkeys=(
   D4C501DA48EB797A081750939449C2F50996635F # Marco Trevisan (Trevino) <mail@3v1n0.net>
 )

@@ -16,7 +16,8 @@
 //   GAP_S     touch split gap in seconds                     (default 0.7)
 //   ENROLL_CAP  max enroll touches kept                      (default 12)
 //   LEARN     1 = adaptive-append rep of each genuine accept (default 0)
-//   TADAPT / TREDUNDANT   learn band when LEARN=1            (default 100 / 1500)
+//   TADAPT    learn threshold when LEARN=1 (clamped >= TVERIFY, default 100)
+//   ADAPT_MAX learned-template ring size when LEARN=1 (default 48, as the driver)
 //   VERBOSE   1 = print every touch's score                  (default 0)
 
 #include <cstdio>
@@ -126,8 +127,8 @@ int main(int argc, char** argv) {
     double GAP_S      = envd("GAP_S", 0.7);
     int    ENROLL_CAP = envi("ENROLL_CAP", 12);
     int    LEARN      = envi("LEARN", 0);
-    int    TADAPT     = envi("TADAPT", 100);
-    int    TREDUNDANT = envi("TREDUNDANT", 1500);
+    int    TADAPT     = std::max(envi("TADAPT", 100), TVERIFY);
+    int    ADAPT_MAX  = std::max(envi("ADAPT_MAX", 48), 1);
     int    VERBOSE    = envi("VERBOSE", 0);
 
     std::vector<uint16_t> bg;
@@ -169,8 +170,18 @@ int main(int argc, char** argv) {
             for (auto* p : eps) gm168_sigfm_press_free(p);
             continue;
         }
-        SigfmGallery* g = gm168_sigfm_gallery_load(blob, blen);
-        free(blob);
+        // Learned templates live in a fixed ring of ADAPT_MAX slots, as in the
+        // driver: each one overwrites the slot under the write position.
+        std::vector<std::vector<uint8_t>> ring(ADAPT_MAX);
+        int next = 0;
+        auto load_gallery = [&]() {
+            SigfmGallery* gg = gm168_sigfm_gallery_load(blob, blen);
+            for (auto& r : ring)
+                if (gg && !r.empty())
+                    gm168_sigfm_gallery_append_template(gg, r.data(), (int)r.size());
+            return gg;
+        };
+        SigfmGallery* g = load_gallery();
 
         Stat gs, is;
         auto run = [&](std::vector<Touch>& ts, Stat& st, bool genuine) {
@@ -188,10 +199,16 @@ int main(int argc, char** argv) {
                     printf("    %s %-10s score=%d inliers=%d%s\n", sd.c_str(),
                            genuine ? "genuine" : "impostor", score, inl,
                            ok ? "  ACCEPT" : "");
-                if (genuine && LEARN && ok && score >= TADAPT && score < TREDUNDANT) {
+                if (genuine && LEARN && ok && score >= TADAPT) {
                     int rl = 0;
                     uint8_t* rep = gm168_sigfm_press_serialize_rep(p, &rl);
-                    if (rep) { gm168_sigfm_gallery_append_template(g, rep, rl); free(rep); }
+                    if (rep) {
+                        ring[next].assign(rep, rep + rl);
+                        next = (next + 1) % ADAPT_MAX;
+                        free(rep);
+                        gm168_sigfm_gallery_free(g);
+                        g = load_gallery();
+                    }
                 }
                 gm168_sigfm_press_free(p);
             }
@@ -210,6 +227,7 @@ int main(int argc, char** argv) {
         for (int s : is.scores) itot.scores.push_back(s);
 
         gm168_sigfm_gallery_free(g);
+        free(blob);
         for (auto* p : eps) gm168_sigfm_press_free(p);
     }
 

@@ -407,9 +407,10 @@ adaptive gallery). Delete those to reset enrolment/learning.
 - **Enrollment** keeps every press that has features and gates the finger on a
   self-consistent cluster.
 - **Adaptive gallery**: a confident verify (well above the impostor ceiling)
-  appends that placement to a rolling per-enrollment sidecar
-  (`/var/lib/fprint/goodix-gm168-adapt.bin`), so coverage of your real
-  placements grows with use. Re-enrolling or deleting the file resets it.
+  writes that placement into a per-enrollment sidecar
+  (`/var/lib/fprint/goodix-gm168-adapt.bin`): a fixed ring of 48 slots in
+  which each new placement overwrites the oldest one, so coverage follows your
+  real placements. Re-enrolling or deleting the file resets it.
 - **Calibration** rejects dark frames contaminated by a resting finger and
   caches a clean dark reference for fast, robust startup.
 
