@@ -42,6 +42,7 @@ the impostor ceiling.
 | `ENROLL_CAP` | 12 | max enroll touches kept in the gallery |
 | `LEARN` | 0 | 1 = adaptive-append each genuine accept (models the driver's in-use learning) |
 | `TADAPT` | 100 | learn threshold when `LEARN=1` (clamped to ≥ `TVERIFY`, as in the driver) |
+| `ADAPT_MAX` | 48 | learned-template ring size when `LEARN=1` (newest overwrites oldest, as in the driver) |
 | `DENSE` | 0 | 1 = put every enroll frame in the gallery (vs one representative per touch) |
 | `TRANSPOSE` | 1 | transpose recorded 80×64 frames to the driver's 64×80 |
 | `VERBOSE` | 0 | print every touch's score |

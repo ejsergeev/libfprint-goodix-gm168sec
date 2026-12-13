@@ -114,8 +114,8 @@ index 0000000..f43ea48
 +touch, which proves only that the user can repeat that press (measured:
 +three such "passes" seconds apart preceded two all-miss verify sessions);
 +those prompt "lift your hand fully away, then press once more" and are not
-+counted (with the standard 2-consecutive escape). A pass that only just
-+clears the bar (< 2×TVERIFY) is additionally learned as coverage. A touch
++counted (with the standard 2-consecutive escape). A pass is only counted,
++never added to the gallery. A touch
 +that fails to verify (after the usual quality gates and the same-contact
 +bound) is **appended to the gallery**, capped at
 +`GM168_ENROLL_REHEARSE_MAX_APPENDS` (12) and the 32-press matrix bound — rehearsal capacity is deliberately independent of
@@ -454,7 +454,7 @@ new file mode 100644
 index 0000000..4a9e651
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_enroll.c
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,462 @@
 +/*
 + * Enrollment quality policy implementation (see goodix_gm168_enroll.h).
 + *
@@ -754,28 +754,8 @@ index 0000000..4a9e651
 +            }
 +          e->consec_repeat = 0;
 +          e->rehearse_pass++;
-+          /* A pass that only just clears the bar is itself novel coverage:
-+           * learn it too (a near-duplicate of a stored template scores far
-+           * above 2x tverify and is excluded). */
-+          if (score < 2 * e->p.tverify &&
-+              e->n < GM168_ENROLL_HARD_MAX_PRESSES &&
-+              e->rehearse_appends < e->p.rehearse_max_appends)
-+            {
-+              for (int j = 0; j < e->n; j++)
-+                {
-+                  e->dir[e->n][j] = new_dir[j];
-+                  e->dir[j][e->n] = rev_dir[j];
-+                }
-+              e->dir[e->n][e->n] = 0;
-+              e->press[e->n] = press;
-+              e->n++;
-+              e->rehearse_appends++;
-+              set_last_reh (e, press, FALSE);
-+            }
-+          else
-+            {
-+              set_last_reh (e, press, TRUE);
-+            }
++          /* A pass only counts; it is never added to the gallery. */
++          set_last_reh (e, press, TRUE);
 +          return GM168_ENROLL_TOUCH_REHEARSAL_PASS;
 +        }
 +
@@ -1833,7 +1813,7 @@ new file mode 100644
 index 0000000..ef418ce
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,3972 @@
+@@ -0,0 +1,4006 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -1990,10 +1970,12 @@ index 0000000..ef418ce
 + * verify that scores far above the measured impostor ceiling (max 41 over
 + * 1170 cross-finger trials, historical worst 56) is genuine beyond doubt, so
 + * its representative template is appended to a sidecar gallery keyed to the
-+ * enrolled template's hash. Every such press is learned, whatever its score;
-+ * the sidecar is a rolling window (the oldest learned template drops out when
-+ * it is full), deleted whenever the enrollment changes, and removing the file
-+ * resets learning.
++ * enrolled template's hash. Every such press is learned, whatever its score.
++ * The sidecar is a fixed ring of GM168_SIGFM_ADAPT_MAX slots with a write
++ * position: each learned template overwrites the slot under it and the
++ * position advances, so the oldest learned template is the one replaced. It
++ * is deleted whenever the enrollment changes; removing the file resets
++ * learning.
 + */
 +#define GM168_SIGFM_TADAPT           100
 +#define GM168_SIGFM_ADAPT_MAX        48
@@ -2061,7 +2043,8 @@ index 0000000..ef418ce
 +                                      GM168_SIGFM_ADAPT_MAX); }
 +#define GM168_ADAPT_ENV      "FP_GM168_SIGFM_ADAPT"
 +#define GM168_ADAPT_DEFAULT  "/var/lib/fprint/goodix-gm168-adapt.bin"
-+#define GM168_ADAPT_HDR_LEN  (4 + 4 + 64 + 4)   /* magic, version, sha hex, count */
++#define GM168_ADAPT_VERSION  2
++#define GM168_ADAPT_HDR_LEN  (4 + 4 + 64 + 4 + 4) /* magic, version, sha hex, slots, next */
 +
 +/*
 + * Diagnostic instrumentation (logging only, no behaviour change).
@@ -2347,9 +2330,9 @@ index 0000000..ef418ce
 +static int enroll_visible_stage (const Gm168Enroll *enroll);
 +static void op_fail (FpiDeviceGoodixGm168Sigfm *self,
 +                     GError                    *error);
-+static int adapt_append (const char   *sha_hex,
-+                         const guint8 *tmpl,
-+                         guint32       tlen);
++static int adapt_store (const char   *sha_hex,
++                        const guint8 *tmpl,
++                        guint32       tlen);
 +
 +/* ------------------------------------------------------------------------
 + * Pre-shared key
@@ -5141,7 +5124,7 @@ index 0000000..ef418ce
 +     * that cannot unlock can never teach — and no more than that): either
 +     * a sigfm score at TADAPT (clamped >= TVERIFY) or a fusion accept,
 +     * whose bar an impostor would equally have to defeat (0/388 offline,
-+     * clean live). There is no novelty test: the rolling window alone bounds
++     * clean live). There is no novelty test: the fixed ring alone bounds
 +     * the gallery. Learning on fusion accepts matters: the near-miss band IS
 +     * the user's habitual placement zone, so it is exactly what the
 +     * adaptive gallery needs to cover.
@@ -5153,7 +5136,7 @@ index 0000000..ef418ce
 +
 +        if (tmpl != NULL)
 +          {
-+            int n = adapt_append (self->gallery_sha, tmpl, (guint32) tlen);
++            int n = adapt_store (self->gallery_sha, tmpl, (guint32) tlen);
 +
 +            if (n >= 0)
 +              fp_info ("learned a new placement (score %d%s): adaptive "
@@ -5206,7 +5189,7 @@ index 0000000..ef418ce
 +  g_autofree char *path = adapt_path ();
 +  g_autofree gchar *buf = NULL;
 +  gsize len = 0, off;
-+  guint32 ver = 0, count = 0;
++  guint32 ver = 0, slots = 0;
 +  int loaded = 0;
 +
 +  if (!g_file_get_contents (path, &buf, &len, NULL))
@@ -5219,16 +5202,18 @@ index 0000000..ef418ce
 +      return 0;
 +    }
 +  memcpy (&ver, buf + 4, 4);
-+  if (ver != 1 || memcmp (buf + 8, sha_hex, 64) != 0)
++  if (ver != GM168_ADAPT_VERSION || memcmp (buf + 8, sha_hex, 64) != 0)
 +    {
-+      fp_dbg ("adaptive gallery belongs to a different enrollment, resetting");
++      fp_dbg ("adaptive gallery is in an older format or belongs to a "
++              "different enrollment, resetting");
 +      g_unlink (path);
 +      return 0;
 +    }
-+  memcpy (&count, buf + 72, 4);
++  memcpy (&slots, buf + 72, 4);
 +
++  /* Every slot is a length-prefixed record; an unused slot has length 0. */
 +  off = GM168_ADAPT_HDR_LEN;
-+  for (guint32 i = 0; i < count; i++)
++  for (guint32 i = 0; i < slots; i++)
 +    {
 +      guint32 tl = 0;
 +
@@ -5236,9 +5221,10 @@ index 0000000..ef418ce
 +        break;
 +      memcpy (&tl, buf + off, 4);
 +      off += 4;
-+      if (tl == 0 || off + tl > len)
++      if (off + tl > len)
 +        break;
-+      if (gm168_sigfm_gallery_append_template (gal, (const guint8 *) buf + off,
++      if (tl > 0 &&
++          gm168_sigfm_gallery_append_template (gal, (const guint8 *) buf + off,
 +                                               tl) == 0)
 +        loaded++;
 +      off += tl;
@@ -5247,54 +5233,82 @@ index 0000000..ef418ce
 +  return loaded;
 +}
 +
-+/* Append one serialized template, dropping the oldest when the cap is
-+ * reached (a rolling window of recent placements); returns the new count,
-+ * or -1. */
++/*
++ * Write one serialized template into a fixed-size ring and advance the write
++ * position. The ring gets op_adapt_max () slots when it is created (unused
++ * slots are zero-length records, which adapt_load skips) and keeps that size.
++ * Every learned template overwrites the slot under the write position, so the
++ * oldest learned template is the one replaced. Returns the number of
++ * non-empty slots, or -1.
++ */
 +static int
-+adapt_append (const char *sha_hex, const guint8 *tmpl, guint32 tlen)
++adapt_store (const char *sha_hex, const guint8 *tmpl, guint32 tlen)
 +{
 +  g_autofree char *path = adapt_path ();
 +  g_autofree gchar *old = NULL;
++  g_autoptr(GPtrArray) rec =
++    g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
 +  g_autoptr(GByteArray) out = g_byte_array_new ();
 +  g_autoptr(GError) error = NULL;
 +  gsize old_len = 0;
-+  guint32 ver = 1, count = 0;
++  guint32 ver = GM168_ADAPT_VERSION, slots = 0, next = 0;
++  int used = 0;
 +
 +  if (g_file_get_contents (path, &old, &old_len, NULL) &&
 +      old_len >= GM168_ADAPT_HDR_LEN && memcmp (old, "SGAD", 4) == 0 &&
-+      memcmp (old + 8, sha_hex, 64) == 0)
++      memcmp (old + 4, &ver, 4) == 0 && memcmp (old + 8, sha_hex, 64) == 0)
 +    {
-+      memcpy (&count, old + 72, 4);
-+      g_byte_array_append (out, (const guint8 *) old, old_len);
++      gsize off = GM168_ADAPT_HDR_LEN;
 +
-+      /* At the cap: drop oldest records until one slot is free. */
-+      while ((int) count >= op_adapt_max () && count > 0)
++      memcpy (&slots, old + 72, 4);
++      memcpy (&next, old + 76, 4);
++      for (guint32 i = 0; i < slots && slots <= 4096; i++)
 +        {
-+          guint32 first_len = 0;
++          guint32 tl = 0;
 +
-+          if (out->len < GM168_ADAPT_HDR_LEN + 4)
++          if (off + 4 > old_len)
 +            break;
-+          memcpy (&first_len, out->data + GM168_ADAPT_HDR_LEN, 4);
-+          if (GM168_ADAPT_HDR_LEN + 4 + first_len > out->len)
++          memcpy (&tl, old + off, 4);
++          off += 4;
++          if (off + tl > old_len)
 +            break;
-+          g_byte_array_remove_range (out, GM168_ADAPT_HDR_LEN,
-+                                     4 + first_len);
-+          count--;
-+          fp_dbg ("adaptive gallery full: dropped the oldest learned template");
++          g_ptr_array_add (rec, g_bytes_new (old + off, tl));
++          off += tl;
++        }
++      if (rec->len != slots || next >= slots)
++        g_ptr_array_set_size (rec, 0);   /* damaged: start a new ring */
++    }
++
++  if (rec->len == 0)
++    {
++      slots = (guint32) MAX (op_adapt_max (), 1);
++      next = 0;
++      for (guint32 i = 0; i < slots; i++)
++        g_ptr_array_add (rec, g_bytes_new (NULL, 0));
++    }
++
++  g_bytes_unref (g_ptr_array_index (rec, next));
++  rec->pdata[next] = g_bytes_new (tmpl, tlen);
++  next = (next + 1) % slots;
++
++  g_byte_array_append (out, (const guint8 *) "SGAD", 4);
++  g_byte_array_append (out, (const guint8 *) &ver, 4);
++  g_byte_array_append (out, (const guint8 *) sha_hex, 64);
++  g_byte_array_append (out, (const guint8 *) &slots, 4);
++  g_byte_array_append (out, (const guint8 *) &next, 4);
++  for (guint32 i = 0; i < slots; i++)
++    {
++      gsize sz = 0;
++      const guint8 *d = g_bytes_get_data (g_ptr_array_index (rec, i), &sz);
++      guint32 tl = (guint32) sz;
++
++      g_byte_array_append (out, (const guint8 *) &tl, 4);
++      if (tl > 0)
++        {
++          g_byte_array_append (out, d, tl);
++          used++;
 +        }
 +    }
-+  else
-+    {
-+      g_byte_array_append (out, (const guint8 *) "SGAD", 4);
-+      g_byte_array_append (out, (const guint8 *) &ver, 4);
-+      g_byte_array_append (out, (const guint8 *) sha_hex, 64);
-+      g_byte_array_append (out, (const guint8 *) &count, 4);
-+    }
-+
-+  g_byte_array_append (out, (const guint8 *) &tlen, 4);
-+  g_byte_array_append (out, tmpl, tlen);
-+  count++;
-+  memcpy (out->data + 72, &count, 4);
 +
 +  if (!g_file_set_contents (path, (const char *) out->data, out->len, &error))
 +    {
@@ -5304,7 +5318,7 @@ index 0000000..ef418ce
 +    }
 +  g_chmod (path, 0600);
 +
-+  return (int) count;
++  return used;
 +}
 +
 +/* Load a stored print's SIGFM gallery (plus any learned templates), or NULL
