@@ -1810,10 +1810,10 @@ index 0000000..52cc7ab
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
 diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..ef418ce
+index 00000000..774e0de8
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,4006 @@
+@@ -0,0 +1,4094 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -1889,6 +1889,11 @@ index 0000000..ef418ce
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
++
++/* A kept session (and its dark reference) is reused by a later open for at
++ * most this long; after that the sensor is initialised and calibrated
++ * afresh, so the reference follows temperature drift. */
++#define GM168_SESSION_REUSE_MAX_S       600
 +
 +/* Number of dark frames averaged for the background reference. */
 +#define GM168_BG_FRAMES                 5
@@ -2236,6 +2241,12 @@ index 0000000..ef418ce
 +  /* TRUE when the previous operation ended in an error: the next press runs
 +   * the resynchronisation sequence first. */
 +  gboolean        needs_recover;
++  /* TRUE while this open runs on a session kept from an earlier open of
++   * the same process, until a press on it succeeds: a failure then falls
++   * back once to a full initialisation. */
++  gboolean        session_reused;
++  /* Monotonic time of the last full initialisation (dark reference age). */
++  gint64          session_started_us;
 +
 +  /* Averaged dark reference, or NULL until calibration completes. */
 +  guint16        *background;
@@ -3364,11 +3375,22 @@ index 0000000..ef418ce
 +              double m1 = frame_mean (self->bg_frame[0]);
 +              double mc = frame_mean (cache);
 +
-+              if (ABS (m1 - mc) <= 0.02 * mc)
++              /* A finger only lowers a dark frame's mean, and the full
++               * calibration below would fall back to this same cached
++               * reference once every frame came out contaminated. When the
++               * first frame already shows a finger (the user touched before
++               * the sensor was ready), take that outcome now instead of
++               * capturing four more frames under the finger. */
++              if (ABS (m1 - mc) <= 0.02 * mc || m1 < 0.95 * mc)
 +                {
-+                  fp_dbg ("first dark frame (mean %.1f) confirms the cached "
-+                          "reference (mean %.1f), skipping full calibration",
-+                          m1, mc);
++                  if (m1 < 0.95 * mc)
++                    fp_info ("first dark frame (mean %.1f) is well below the "
++                             "cached reference (mean %.1f): finger on the "
++                             "sensor, using the cached reference", m1, mc);
++                  else
++                    fp_dbg ("first dark frame (mean %.1f) confirms the cached "
++                            "reference (mean %.1f), skipping full calibration",
++                            m1, mc);
 +                  g_free (self->background);
 +                  self->background = g_steal_pointer (&cache);
 +                  dbg_stats16 ("calibration-background", self->background,
@@ -3602,6 +3624,8 @@ index 0000000..ef418ce
 +  fp_dbg ("sensor initialised, calibrated and armed");
 +  self->session_ready = TRUE;
 +  self->needs_recover = FALSE;
++  self->session_reused = FALSE;
++  self->session_started_us = g_get_monotonic_time ();
 +  start_press (self);
 +}
 +
@@ -4220,6 +4244,24 @@ index 0000000..ef418ce
 +                           NULL);
 +}
 +
++/*
++ * End a press as soon as it has matched. fprintd answers VerifyStop only
++ * once the driver completes, and a client stops the operation the moment it
++ * has the verdict, so re-arming detection and waiting for the lift here only
++ * delay sudo or the unlock (by most of a second). Detection is re-armed by
++ * the resynchronisation at the start of the next press instead; a new claim
++ * runs the full initialisation anyway.
++ */
++static void
++press_finish_on_match (FpiDeviceGoodixGm168Sigfm *self,
++                       FpiSsm                    *ssm)
++{
++  self->needs_recover = TRUE;
++  self->img_len = 0;
++  self->frames_done++;
++  fpi_ssm_mark_completed (ssm);
++}
++
 +static void
 +press_run_state (FpiSsm   *ssm,
 +                 FpDevice *device)
@@ -4393,8 +4435,8 @@ index 0000000..ef418ce
 +                if (matched)
 +                  {
 +                    /* The engine accepted this frame: report a verify match
-+                     * at once (identify reports when the press completes)
-+                     * and stop capturing. */
++                     * at once (identify reports when the press completes,
++                     * which is now) and stop capturing. */
 +                    if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY &&
 +                        !self->verify_reported)
 +                      {
@@ -4402,9 +4444,7 @@ index 0000000..ef418ce
 +                        fpi_device_verify_report (device, FPI_MATCH_SUCCESS,
 +                                                  NULL, NULL);
 +                      }
-+                    self->img_len = 0;
-+                    self->frames_done++;
-+                    fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++                    press_finish_on_match (self, ssm);
 +                    break;
 +                  }
 +              }
@@ -4436,8 +4476,8 @@ index 0000000..ef418ce
 +                 * arrives (the press score is the max, so the result is
 +                 * identical to scoring at the end), and a frame that already
 +                 * clears the threshold reports MATCH immediately — fprintd
-+                 * signals the result on the report, so the user is unlocked
-+                 * seconds before the re-arm housekeeping finishes.
++                 * signals the result on the report, and the press ends at once
++                 * (press_finish_on_match) instead of re-arming first.
 +                 */
 +                if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY &&
 +                    self->gallery != NULL)
@@ -4459,9 +4499,7 @@ index 0000000..ef418ce
 +                        self->verify_reported = TRUE;
 +                        fpi_device_verify_report (device, FPI_MATCH_SUCCESS,
 +                                                  NULL, NULL);
-+                        self->img_len = 0;
-+                        self->frames_done++;
-+                        fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++                        press_finish_on_match (self, ssm);
 +                        break;
 +                      }
 +                  }
@@ -5461,10 +5499,31 @@ index 0000000..ef418ce
 +
 +  if (error != NULL)
 +    {
++      /* A kept session can be gone without notice (the sensor lost power,
++       * or another process reset it). Throw it away and run the full
++       * initialisation once, within the same operation. */
++      if (self->session_reused && !self->device_removed &&
++          !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++        {
++          fp_warn ("the kept sensor session failed (%s); initialising afresh",
++                   error->message);
++          g_error_free (error);
++          self->session_reused = FALSE;
++          self->session_ready = FALSE;
++          self->needs_recover = FALSE;
++          g_clear_pointer (&self->background, g_free);
++          /* The matcher connection carries the old dark reference. */
++          g_clear_pointer (&self->gx, gm168_matchd_free);
++          start_press (self);
++          return;
++        }
++
 +      op_fail (self, error);
 +      return;
 +    }
 +
++  /* The press worked, so the session is sound. */
++  self->session_reused = FALSE;
 +  press = g_steal_pointer (&self->cur_press);
 +
 +  switch (fpi_device_get_current_action (device))
@@ -5587,9 +5646,30 @@ index 0000000..ef418ce
 +  GUsbDevice *usb = fpi_device_get_usb_device (device);
 +
 +  self->device_removed = FALSE;
-+  self->session_ready = FALSE;
-+  self->needs_recover = FALSE;
 +  self->init_attempts = 0;
++
++  /*
++   * Reuse the session kept by dev_close when there is one, as the capture
++   * driver does: the sensor holds its side for as long as it has power, so
++   * the reset, handshake and calibration (about a second) are skipped. The
++   * first press resynchronises detection; if the session turns out to be
++   * gone, press_completed falls back to a full initialisation.
++   */
++  if (self->session_ready && self->background != NULL &&
++      goodix_gm168_tls_handshake_done (&self->tls) &&
++      g_get_monotonic_time () - self->session_started_us <
++      (gint64) GM168_SESSION_REUSE_MAX_S * G_USEC_PER_SEC)
++    {
++      fp_dbg ("reusing the live sensor session");
++      self->session_reused = TRUE;
++      self->needs_recover = TRUE;
++    }
++  else
++    {
++      self->session_ready = FALSE;
++      self->session_reused = FALSE;
++      self->needs_recover = FALSE;
++    }
 +
 +  if (self->stitch_buf == NULL)
 +    self->stitch_buf = g_byte_array_new ();
@@ -5615,9 +5695,17 @@ index 0000000..ef418ce
 +  FpiDeviceGoodixGm168Sigfm *self = FPI_DEVICE_GOODIXGM168SIGFM (device);
 +  g_autoptr(GError) error = NULL;
 +
-+  goodix_gm168_tls_deinit (&self->tls);
-+  self->session_ready = FALSE;
-+  g_clear_pointer (&self->background, g_free);
++  /* The TLS session and the dark reference are kept for the next open (see
++   * dev_open); the sensor will not renegotiate a live session anyway, and a
++   * fresh one would need a USB reset. They are released in the finalizer,
++   * or dropped here if the device is gone. */
++  if (self->device_removed)
++    {
++      goodix_gm168_tls_deinit (&self->tls);
++      self->session_ready = FALSE;
++      g_clear_pointer (&self->background, g_free);
++    }
++  self->session_reused = FALSE;
 +  clear_bg_frames (self);
 +  gx_reset_operation (self);
 +  g_clear_pointer (&self->gx, gm168_matchd_free);
