@@ -16,7 +16,7 @@
 //   GAP_S     touch split gap in seconds                     (default 0.7)
 //   ENROLL_CAP  max enroll touches kept                      (default 12)
 //   LEARN     1 = adaptive-append rep of each genuine accept (default 0)
-//   TADAPT / TREDUNDANT   learn band when LEARN=1            (default 100 / 1500)
+//   TADAPT    learn threshold when LEARN=1 (clamped >= TVERIFY, default 100)
 //   VERBOSE   1 = print every touch's score                  (default 0)
 
 #include <cstdio>
@@ -126,8 +126,7 @@ int main(int argc, char** argv) {
     double GAP_S      = envd("GAP_S", 0.7);
     int    ENROLL_CAP = envi("ENROLL_CAP", 12);
     int    LEARN      = envi("LEARN", 0);
-    int    TADAPT     = envi("TADAPT", 100);
-    int    TREDUNDANT = envi("TREDUNDANT", 1500);
+    int    TADAPT     = std::max(envi("TADAPT", 100), TVERIFY);
     int    VERBOSE    = envi("VERBOSE", 0);
 
     std::vector<uint16_t> bg;
@@ -188,7 +187,7 @@ int main(int argc, char** argv) {
                     printf("    %s %-10s score=%d inliers=%d%s\n", sd.c_str(),
                            genuine ? "genuine" : "impostor", score, inl,
                            ok ? "  ACCEPT" : "");
-                if (genuine && LEARN && ok && score >= TADAPT && score < TREDUNDANT) {
+                if (genuine && LEARN && ok && score >= TADAPT) {
                     int rl = 0;
                     uint8_t* rep = gm168_sigfm_press_serialize_rep(p, &rl);
                     if (rep) { gm168_sigfm_gallery_append_template(g, rep, rl); free(rep); }

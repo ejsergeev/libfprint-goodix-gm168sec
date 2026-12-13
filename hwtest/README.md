@@ -41,7 +41,7 @@ the impostor ceiling.
 | `GAP_S` | 0.7 | touch-split gap in seconds (same grouping as matchd replay) |
 | `ENROLL_CAP` | 12 | max enroll touches kept in the gallery |
 | `LEARN` | 0 | 1 = adaptive-append each genuine accept (models the driver's in-use learning) |
-| `TADAPT` / `TREDUNDANT` | 100 / 1500 | learn band when `LEARN=1` |
+| `TADAPT` | 100 | learn threshold when `LEARN=1` (clamped to ≥ `TVERIFY`, as in the driver) |
 | `DENSE` | 0 | 1 = put every enroll frame in the gallery (vs one representative per touch) |
 | `TRANSPOSE` | 1 | transpose recorded 80×64 frames to the driver's 64×80 |
 | `VERBOSE` | 0 | print every touch's score |

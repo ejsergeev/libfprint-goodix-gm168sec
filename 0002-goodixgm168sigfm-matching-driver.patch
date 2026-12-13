@@ -1833,7 +1833,7 @@ new file mode 100644
 index 0000000..ef418ce
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,3977 @@
+@@ -0,0 +1,3972 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -1990,13 +1990,13 @@ index 0000000..ef418ce
 + * verify that scores far above the measured impostor ceiling (max 41 over
 + * 1170 cross-finger trials, historical worst 56) is genuine beyond doubt, so
 + * its representative template is appended to a sidecar gallery keyed to the
-+ * enrolled template's hash. Near-duplicate probes (score above the redundancy
-+ * bound) teach nothing and are skipped. The sidecar is capped, deleted
-+ * whenever the enrollment changes, and removing the file resets learning.
++ * enrolled template's hash. Every such press is learned, whatever its score;
++ * the sidecar is a rolling window (the oldest learned template drops out when
++ * it is full), deleted whenever the enrollment changes, and removing the file
++ * resets learning.
 + */
 +#define GM168_SIGFM_TADAPT           100
-+#define GM168_SIGFM_ADAPT_REDUNDANT  1500
-+#define GM168_SIGFM_ADAPT_MAX        24
++#define GM168_SIGFM_ADAPT_MAX        48
 +
 +/*
 + * The operating point (thresholds) must scale with the SIGFM matcher
@@ -2034,10 +2034,6 @@ index 0000000..ef418ce
 +   */
 +  return MAX (env_int ("GM168_TADAPT", GM168_SIGFM_TADAPT), op_tverify ());
 +}
-+static int
-+op_tredundant (void) { return env_int ("GM168_TREDUNDANT",
-+                                       GM168_SIGFM_ADAPT_REDUNDANT); }
-+
 +/*
 + * Fusion channel (research/39 P2), OFF unless both knobs are set: a verify
 + * press whose sigfm score lands in [GM168_TFUSE_SIG, TVERIFY) is confirmed
@@ -5145,13 +5141,12 @@ index 0000000..ef418ce
 +     * that cannot unlock can never teach — and no more than that): either
 +     * a sigfm score at TADAPT (clamped >= TVERIFY) or a fusion accept,
 +     * whose bar an impostor would equally have to defeat (0/388 offline,
-+     * clean live). Near-duplicates of the gallery teach nothing and are
-+     * skipped. Learning on fusion accepts matters: the near-miss band IS
++     * clean live). There is no novelty test: the rolling window alone bounds
++     * the gallery. Learning on fusion accepts matters: the near-miss band IS
 +     * the user's habitual placement zone, so it is exactly what the
 +     * adaptive gallery needs to cover.
 +     */
-+    if (((score >= op_tadapt ()) || fused) && score < op_tredundant () &&
-+        self->gallery_sha != NULL)
++    if (((score >= op_tadapt ()) || fused) && self->gallery_sha != NULL)
 +      {
 +        int tlen = 0;
 +        uint8_t *tmpl = gm168_sigfm_press_serialize_rep (press, &tlen);
