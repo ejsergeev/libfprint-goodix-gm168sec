@@ -1810,10 +1810,10 @@ index 0000000..52cc7ab
 +void gm168_pp_route_b (const uint16_t *raw, const uint16_t *bg, uint8_t *out8);
 diff --git c/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
 new file mode 100644
-index 0000000..ef418ce
+index 00000000..fe456453
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_sigfm.c
-@@ -0,0 +1,4006 @@
+@@ -0,0 +1,4031 @@
 +/*
 + * Goodix GM168SEC — native libfprint FpDevice driver using the SIGFM matcher.
 + * Copyright (C) 2026 Goodix GM168 Linux driver contributors
@@ -3364,11 +3364,22 @@ index 0000000..ef418ce
 +              double m1 = frame_mean (self->bg_frame[0]);
 +              double mc = frame_mean (cache);
 +
-+              if (ABS (m1 - mc) <= 0.02 * mc)
++              /* A finger only lowers a dark frame's mean, and the full
++               * calibration below would fall back to this same cached
++               * reference once every frame came out contaminated. When the
++               * first frame already shows a finger (the user touched before
++               * the sensor was ready), take that outcome now instead of
++               * capturing four more frames under the finger. */
++              if (ABS (m1 - mc) <= 0.02 * mc || m1 < 0.95 * mc)
 +                {
-+                  fp_dbg ("first dark frame (mean %.1f) confirms the cached "
-+                          "reference (mean %.1f), skipping full calibration",
-+                          m1, mc);
++                  if (m1 < 0.95 * mc)
++                    fp_info ("first dark frame (mean %.1f) is well below the "
++                             "cached reference (mean %.1f): finger on the "
++                             "sensor, using the cached reference", m1, mc);
++                  else
++                    fp_dbg ("first dark frame (mean %.1f) confirms the cached "
++                            "reference (mean %.1f), skipping full calibration",
++                            m1, mc);
 +                  g_free (self->background);
 +                  self->background = g_steal_pointer (&cache);
 +                  dbg_stats16 ("calibration-background", self->background,
@@ -4220,6 +4231,24 @@ index 0000000..ef418ce
 +                           NULL);
 +}
 +
++/*
++ * End a press as soon as it has matched. fprintd answers VerifyStop only
++ * once the driver completes, and a client stops the operation the moment it
++ * has the verdict, so re-arming detection and waiting for the lift here only
++ * delay sudo or the unlock (by most of a second). Detection is re-armed by
++ * the resynchronisation at the start of the next press instead; a new claim
++ * runs the full initialisation anyway.
++ */
++static void
++press_finish_on_match (FpiDeviceGoodixGm168Sigfm *self,
++                       FpiSsm                    *ssm)
++{
++  self->needs_recover = TRUE;
++  self->img_len = 0;
++  self->frames_done++;
++  fpi_ssm_mark_completed (ssm);
++}
++
 +static void
 +press_run_state (FpiSsm   *ssm,
 +                 FpDevice *device)
@@ -4393,8 +4422,8 @@ index 0000000..ef418ce
 +                if (matched)
 +                  {
 +                    /* The engine accepted this frame: report a verify match
-+                     * at once (identify reports when the press completes)
-+                     * and stop capturing. */
++                     * at once (identify reports when the press completes,
++                     * which is now) and stop capturing. */
 +                    if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY &&
 +                        !self->verify_reported)
 +                      {
@@ -4402,9 +4431,7 @@ index 0000000..ef418ce
 +                        fpi_device_verify_report (device, FPI_MATCH_SUCCESS,
 +                                                  NULL, NULL);
 +                      }
-+                    self->img_len = 0;
-+                    self->frames_done++;
-+                    fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++                    press_finish_on_match (self, ssm);
 +                    break;
 +                  }
 +              }
@@ -4436,8 +4463,8 @@ index 0000000..ef418ce
 +                 * arrives (the press score is the max, so the result is
 +                 * identical to scoring at the end), and a frame that already
 +                 * clears the threshold reports MATCH immediately — fprintd
-+                 * signals the result on the report, so the user is unlocked
-+                 * seconds before the re-arm housekeeping finishes.
++                 * signals the result on the report, and the press ends at once
++                 * (press_finish_on_match) instead of re-arming first.
 +                 */
 +                if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY &&
 +                    self->gallery != NULL)
@@ -4459,9 +4486,7 @@ index 0000000..ef418ce
 +                        self->verify_reported = TRUE;
 +                        fpi_device_verify_report (device, FPI_MATCH_SUCCESS,
 +                                                  NULL, NULL);
-+                        self->img_len = 0;
-+                        self->frames_done++;
-+                        fpi_ssm_jump_to_state (ssm, PRESS_REARM_34_1);
++                        press_finish_on_match (self, ssm);
 +                        break;
 +                      }
 +                  }
