@@ -1191,7 +1191,7 @@ new file mode 100644
 index 0000000..decfa07
 --- /dev/null
 +++ w/libfprint/drivers/goodixgm168sigfm/goodix_gm168_matchd.c
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,426 @@
 +/*
 + * Goodix GM168SEC — client for the external vendor-engine matcher (gm168-matchd)
 + *
@@ -1417,6 +1417,19 @@ index 0000000..decfa07
 +  if (!call (m, OP_QUALITY, req, &status, &reply, error))
 +    return FALSE;
 +  r = reply != NULL ? g_bytes_get_data (reply, &rlen) : NULL;
++  if (status == ST_ENGINE)
++    {
++      /* The engine refused this one frame (its preprocessor found the image
++       * suspect, for instance a residual print). The engine itself is fine:
++       * a dead engine answers ST_ENGINE_GONE. Report a poor image so that the
++       * caller asks for another touch instead of ending the operation. */
++      fp_dbg ("matcher refused the frame (status %d): treated as a poor image",
++              status);
++      *quality = 0;
++      *coverage = 0;
++      *usable = FALSE;
++      return TRUE;
++    }
 +  if (status != ST_OK || rlen < 3)
 +    {
 +      g_propagate_error (error, status_error ("image check", status));
@@ -1465,6 +1478,16 @@ index 0000000..decfa07
 +  if (!call (m, OP_ENROLL_ADD, req, &status, &reply, error))
 +    return GM168_MATCHD_ADD_ERROR;
 +  r = reply != NULL ? g_bytes_get_data (reply, &rlen) : NULL;
++  if (status == ST_ENGINE)
++    {
++      /* A refused frame, as in gm168_matchd_quality(): nothing was added. */
++      fp_dbg ("matcher refused the enrolment frame (status %d): treated as a "
++              "poor image", status);
++      *quality = 0;
++      *coverage = 0;
++      *overlap = 0;
++      return GM168_MATCHD_ADD_POOR_IMAGE;
++    }
 +  if (rlen < 8 ||
 +      (status != ST_OK && status != ST_POOR_IMAGE && status != ST_DUPLICATE))
 +    {
@@ -1554,6 +1577,14 @@ index 0000000..decfa07
 +      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
 +                           "the matcher rejected the stored template; enrol again");
 +      return FALSE;
++    }
++  if (status == ST_ENGINE)
++    {
++      /* A refused frame, as in gm168_matchd_quality(): no match, not usable,
++       * so the caller asks for another touch. */
++      fp_dbg ("matcher refused the frame (status %d): treated as a poor image",
++              status);
++      return TRUE;
 +    }
 +  if (status != ST_OK || rlen < 12)
 +    {
