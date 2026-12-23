@@ -114,6 +114,12 @@ shows what is in place and what is missing.
 
 ### 4. Optional: the same matcher as Windows Hello
 
+> **No-Wine alternative.** If you would rather not run Wine or the vendor DLL, the open
+> clean-room matcher [`gm168sec-open-matcher`](https://github.com/ejsergeev/gm168sec-open-matcher)
+> is a native engine that speaks the same protocol. Run it through the relay in native mode
+> (`gm168-matchd --native --engine <binary>`, see [`matchd/README.md`](matchd/README.md#native-engine-no-wine)).
+> The rest of this section is the vendor-engine (Wine) path.
+
 Out of the box matching is done by the built-in SIFT matcher (SIGFM), which
 is usable but placement-sensitive. The driver can instead use the sensor
 vendor's own engine — the one Windows Hello uses — under Wine. You need the

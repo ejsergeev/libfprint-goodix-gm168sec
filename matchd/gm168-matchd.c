@@ -35,6 +35,7 @@ static const char *opt_wine = "wine64";
 static const char *opt_engine = "/usr/local/lib/gm168-matchd/gm168-matchd-engine.exe";
 static const char *opt_dll = "/usr/local/share/gm168-matchd/GoodixEngineAdapter.dll";
 static const char *opt_socket = "/run/gm168-matchd.sock";
+static int opt_native = 0;            /* --native: run the engine directly, no Wine */
 
 static pid_t   eng_pid = -1;
 static int     eng_in = -1, eng_out = -1;
@@ -61,7 +62,8 @@ static int engine_start(void) {
     dup2(to_child[0], 0); dup2(from_child[1], 1);
     setenv("WINEDEBUG", "-all", 0);
     setenv("WINEDLLOVERRIDES", "mscoree,mshtml=", 0);   /* no Mono/Gecko prompts */
-    execlp(opt_wine, opt_wine, exe, dll, (char *) NULL);
+    if (opt_native) execlp(opt_engine, opt_engine, (char *) NULL);
+    else            execlp(opt_wine, opt_wine, exe, dll, (char *) NULL);
     _exit(127);
   }
   close(to_child[0]); close(from_child[1]);
@@ -174,12 +176,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--engine") && i + 1 < argc) opt_engine = argv[++i];
     else if (!strcmp(argv[i], "--dll") && i + 1 < argc) opt_dll = argv[++i];
     else if (!strcmp(argv[i], "--socket") && i + 1 < argc) opt_socket = argv[++i];
+    else if (!strcmp(argv[i], "--native")) opt_native = 1;
     else {
-      fprintf(stderr, "usage: gm168-matchd [--socket PATH] [--dll PATH] [--engine PATH] [--wine CMD]\n");
+      fprintf(stderr, "usage: gm168-matchd [--socket PATH] [--native] [--dll PATH] [--engine PATH] [--wine CMD]\n");
       return 2;
     }
   }
-  if (access(opt_dll, R_OK)) { fprintf(stderr, "gm168-matchd: cannot read %s: %s\n", opt_dll, strerror(errno)); return 1; }
+  if (!opt_native && access(opt_dll, R_OK)) { fprintf(stderr, "gm168-matchd: cannot read %s: %s\n", opt_dll, strerror(errno)); return 1; }
   if (access(opt_engine, R_OK)) { fprintf(stderr, "gm168-matchd: cannot read %s: %s\n", opt_engine, strerror(errno)); return 1; }
   signal(SIGPIPE, SIG_IGN);
   int lfd = listen_socket();
