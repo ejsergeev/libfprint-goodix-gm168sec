@@ -25,6 +25,17 @@ running — if it is down, verification fails with an error instead of falling b
 enrolled earlier with SIGFM keep working through SIGFM. `FP_GM168_MATCHD=0` in fprintd's
 environment turns the engine off for new enrolments.
 
+## Native engine (no Wine)
+
+The relay can also drive a **native** engine that speaks the same stdio protocol,
+with no Wine and no vendor DLL. Pass `--native` and point `--engine` at the binary:
+
+    gm168-matchd --native --socket /run/gm168-matchd.sock --engine /path/to/engine
+
+In native mode the engine is executed directly (no `--dll` is read). This is how the
+open clean-room matcher [`gm168sec-open-matcher`](https://github.com/ejsergeev/gm168sec-open-matcher)
+is used as the engine. Everything below describes the vendor-engine (Wine) path.
+
 ## What it does, and where that comes from
 
 Behaviour mirrors what the Windows driver does with the same engine (constants read from its
